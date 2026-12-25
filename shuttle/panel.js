@@ -59,11 +59,21 @@
     var buckets = $('#buckets')
     buckets.textContent = ''
     var counts = state.counts || {}
+    var qs = state.queueSummary || null
     ;['actionable', 'waiting_ci', 'waiting_human', 'blocked', 'ready', 'excluded'].forEach(function (key) {
       var n = counts[key] || 0
       if (n === 0 && key !== 'actionable') return
-      var cls = 'badge' + (key === 'actionable' && n > 0 ? ' actionable' : '')
-      buckets.appendChild(el('span', { class: cls, text: t('b_' + key) + ' ' + n }))
+      var isLiveActionable = key === 'actionable' && (qs ? (qs.running > 0 || qs.eligible > 0) : n > 0)
+      var cls = 'badge' + (isLiveActionable ? ' actionable' : '')
+      var label = t('b_' + key) + ' ' + n
+      if (key === 'actionable' && qs && n > 0 && (qs.eligible !== n || qs.running > 0)) {
+        var sub = []
+        if (qs.running > 0) sub.push(t('q_running') + ' ' + qs.running)
+        if (qs.eligible > 0) sub.push(t('q_eligible') + ' ' + qs.eligible)
+        if (qs.debounced > 0) sub.push(t('q_cooldown') + ' ' + qs.debounced)
+        if (sub.length > 0) label += ' (' + sub.join(' · ') + ')'
+      }
+      buckets.appendChild(el('span', { class: cls, text: label }))
     })
 
     function makeOpenBtn(taskId) {

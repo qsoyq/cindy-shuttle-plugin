@@ -2789,3 +2789,223 @@ test('0.2.14 fingerprint & debounce reliability: allowPush switch, GraphQL 100+ 
   assert.equal(savedState.dispatchedPrs['960'].failureCount, 0)
   assert.equal(savedState.dispatchedPrs['960'].allowPush, true)
 })
+
+test('0.2.15 live badge summary distinguishes running, eligible, cooled-down, and suppressed PRs', async () => {
+  const t0 = 1_760_000_000_000
+  const mkItem = (number, fp) => ({
+    number,
+    title: `fix: pr #${number}`,
+    url: `https://github.com/owner/repo/pull/${number}`,
+    author: 'alice',
+    isDraft: false,
+    baseRefName: 'main',
+    headRefName: `fix/pr-${number}`,
+    headRefOid: `${String(number).padStart(8, '0')}aaaaaaaa`,
+    isCrossRepository: false,
+    mergeable: 'MERGEABLE',
+    mergeableUnknown: false,
+    reviewDecision: 'REVIEW_REQUIRED',
+    labels: [],
+    unresolvedThreads: 0,
+    unresolvedPaths: [],
+    failedChecks: ['unit'],
+    pendingChecks: [],
+    siblingPrs: [],
+    prFingerprint: fp,
+    bucket: 'actionable',
+    reason: 'ci-failed',
+    actionKinds: ['ci-failed']
+  })
+
+  // 1) Pure helper matrix: running + eligible + debounced + suppressed
+  const cfg = main.normalizeConfig({ repo: 'owner/repo', allowPush: true, debounceHours: 12, excludedPrs: [105] })
+  const st = {
+    ...main.defaultState(),
+    slots: [
+      { id: 'slot-1', status: 'running', pr: 101 },
+      { id: 'slot-2', status: 'idle', pr: null }
+    ],
+    pausedPrs: { '104': { reason: 'hold', at: t0 } },
+    dispatchedPrs: {
+      '103': { prFingerprint: 'fp-103', at: t0 - 60_000, finishedAt: t0 - 30_000, allowPush: true, status: 'completed', outcome: 'pushed', ok: true }
+    },
+    items: [
+      mkItem(101, 'fp-101'), // running
+      mkItem(102, 'fp-102'), // eligible
+      mkItem(103, 'fp-103'), // debounced (pushed)
+      mkItem(104, 'fp-104'), // paused (suppressed)
+      mkItem(105, 'fp-105'), // excluded (suppressed)
+      { ...mkItem(106, 'fp-106'), bucket: 'waiting_human' }
+    ]
+  }
+  const q1 = main.summarizeActionableQueue(st, cfg, t0)
+  assert.deepEqual(q1, {
+    totalActionable: 5,
+    running: 1,
+    activeActionable: 1,
+    eligible: 1,
+    debounced: 1,
+    suppressed: 2
+  })
+  assert.deepEqual(main.formatBadgePayload(st, cfg, t0), {
+    type: 'badge',
+    unread: true,
+    summary: '运行中 1 · 待派发 1'
+  })
+
+  // Only running (no eligible left)
+  const stOnlyRunning = { ...st, items: [mkItem(101, 'fp-101'), mkItem(103, 'fp-103')] }
+  assert.deepEqual(main.formatBadgePayload(stOnlyRunning, cfg, t0), {
+    type: 'badge',
+    unread: true,
+    summary: '运行中 1'
+  })
+
+  // Only eligible (nothing running)
+  const stOnlyEligible = { ...st, slots: [{ id: 'slot-1', status: 'idle', pr: null }], items: [mkItem(102, 'fp-102')] }
+  assert.deepEqual(main.formatBadgePayload(stOnlyEligible, cfg, t0), {
+    type: 'badge',
+    unread: true,
+    summary: '待派发 1 条 PR'
+  })
+
+  // All cooled down / suppressed -> clears unread dot
+  const stAllDone = { ...st, slots: [{ id: 'slot-1', status: 'idle', pr: null }], items: [mkItem(103, 'fp-103'), mkItem(104, 'fp-104')] }
+  assert.deepEqual(main.formatBadgePayload(stAllDone, cfg, t0), {
+    type: 'badge',
+    unread: false
+  })
+
+  // allowPush false -> true wakes up verified_local PR in badge summary
+  const stLocal = {
+    ...main.defaultState(),
+    slots: [{ id: 'slot-1', status: 'idle', pr: null }],
+    dispatchedPrs: {
+      '201': { prFingerprint: 'fp-201', at: t0 - 60_000, finishedAt: t0 - 30_000, allowPush: false, status: 'completed', outcome: 'verified_local', ok: true }
+    },
+    items: [mkItem(201, 'fp-201')]
+  }
+  assert.deepEqual(main.formatBadgePayload(stLocal, { ...cfg, allowPush: false }, t0), { type: 'badge', unread: false })
+  assert.deepEqual(main.formatBadgePayload(stLocal, { ...cfg, allowPush: true }, t0), { type: 'badge', unread: true, summary: '待派发 1 条 PR' })
+
+  // 2) Full runtime lifecycle: scan -> dispatch -> pause -> reconcile (clears badge) -> resume -> cooldown expiry
+  let now = t0
+  let kvBody = {}
+  const badges = []
+  const runs = new Map()
+  let runSeq = 0
+  const fakeFetch = async (url, init = {}) => {
+    if (String(url).includes('/kv')) {
+      if ((init.method || 'GET').toUpperCase() === 'PUT') {
+        kvBody = JSON.parse(init.body)
+        return { ok: true, async json() { return { ok: true } } }
+      }
+      return { ok: true, async json() { return kvBody } }
+    }
+    return { ok: false, status: 404, async json() { return {} } }
+  }
+  const host = {
+    async send(msg) {
+      if (msg.type === 'badge') badges.push(msg)
+      return { ok: true }
+    },
+    tasks: {
+      async capabilities() { return { remoteRoutes: true, createPermissionMode: true } },
+      async create(args) { return { taskId: `task-${++runSeq}`, revision: 1, title: args.title } },
+      async send({ taskId }) {
+        const runId = `run-${taskId}`
+        runs.set(runId, { status: 'running', outputText: '' })
+        return { runId }
+      },
+      async getRun({ runId }) { return { runId, status: runs.get(runId)?.status || 'running' } },
+      async readMessages({ taskId }) {
+        const r = runs.get(`run-${taskId}`)
+        return { items: [{ role: 'assistant', text: r?.outputText || '' }] }
+      },
+      async archive() { return { ok: true } }
+    },
+    node: {
+      async request({ method, params }) {
+        if (method === 'shuttle/scan') {
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              repo: params.repo,
+              author: params.author,
+              scannedAt: now,
+              pagesFetched: 1,
+              totalOpenPrs: 2,
+              fetchedPrs: 2,
+              truncated: false,
+              fingerprint: 'fp-badge-life',
+              debounce: { changed: true, debounced: false, debounceHours: 12, elapsedMs: 0, remainingMs: 0, nextWakeAt: now + 12 * 3600_000 },
+              counts: { actionable: 2, waiting_ci: 0, waiting_human: 0, blocked: 0, ready: 0, excluded: 0 },
+              collisions: [],
+              items: [mkItem(301, 'fp-301'), mkItem(302, 'fp-302')]
+            }
+          }
+        }
+        if (method === 'shuttle/prepare-slot') {
+          return { ok: true, result: { ok: true, slotId: params.slotId, slotPath: '/tmp/slots/slot-1', branch: `shuttle/pr-${params.targetPr}`, headSha: params.targetSha, lockfileHashAfter: 'lh', needsInstall: false, installed: false } }
+        }
+        if (method === 'shuttle/release-slot') {
+          return { ok: true, result: { ok: true, lockfileHash: 'lh', dirty: false } }
+        }
+        return { ok: true, result: {} }
+      }
+    }
+  }
+
+  const rt = main.createRuntime(host, { fetch: fakeFetch, now: () => now, enableTimer: false })
+  await rt.handleUiRequest({
+    action: 'save-config',
+    payload: {
+      repo: 'owner/repo',
+      author: 'alice',
+      repoPath: '/tmp/repo',
+      slotCount: 1,
+      allowPush: true,
+      permissionMode: 'bypassPermissions',
+      route: { agentKind: 'acp', providerId: 'agy', model: 'gemini-4-neon', effort: 'high' }
+    }
+  })
+  assert.equal(badges.length, 0) // empty startup does not spam unread:false
+
+  await rt.handleTool('shuttle_scan', { force: true })
+  assert.deepEqual(badges.at(-1), { type: 'badge', unread: true, summary: '待派发 2 条 PR' })
+
+  const d1 = await rt.handleTool('shuttle_dispatch', { allowPush: true })
+  assert.equal(d1.pr, 301)
+  assert.deepEqual(badges.at(-1), { type: 'badge', unread: true, summary: '运行中 1 · 待派发 1' })
+
+  // Pause the second PR -> badge immediately narrows to 运行中 1
+  await rt.handleTool('shuttle_control', { action: 'pause', pr: 302, reason: 'wait' })
+  assert.deepEqual(badges.at(-1), { type: 'badge', unread: true, summary: '运行中 1' })
+
+  // Finish PR #301 with baseline_wait (2h cooldown) -> badge clears completely
+  runs.get(d1.runId).status = 'completed'
+  runs.get(d1.runId).outputText = '```shuttle-receipt\n' + JSON.stringify({ pr: 301, outcome: 'baseline_wait', summary: 'main red' }) + '\n```'
+  now += 60_000
+  await rt.watchTick()
+  assert.deepEqual(badges.at(-1), { type: 'badge', unread: false })
+
+  const stSnap = await rt.handleTool('shuttle_status', {})
+  assert.deepEqual(stSnap.queueSummary, {
+    totalActionable: 1,
+    running: 0,
+    activeActionable: 0,
+    eligible: 0,
+    debounced: 1,
+    suppressed: 0
+  })
+
+  // Resume #302 -> badge immediately returns to 待派发 1 条 PR
+  await rt.handleTool('shuttle_control', { action: 'resume', pr: 302 })
+  assert.deepEqual(badges.at(-1), { type: 'badge', unread: true, summary: '待派发 1 条 PR' })
+
+  // After 2h baseline_wait cooldown expires on #301, shuttle_status refreshes badge to 待派发 2 条 PR
+  now += 125 * 60_000
+  await rt.handleTool('shuttle_status', {})
+  assert.deepEqual(badges.at(-1), { type: 'badge', unread: true, summary: '待派发 2 条 PR' })
+})

@@ -315,15 +315,27 @@ function applyControlAction(config, state, { action, pr, reason = '' }, now = Da
   const cleanReason = String(reason || '').trim().slice(0, 240)
 
   if (action === 'pause') {
-    nextState.pausedPrs[String(num)] = { at: now, reason: cleanReason || 'user-paused' }
+    const existing = nextState.items.find(it => Number(it.number) === num)
+    nextState.pausedPrs[String(num)] = {
+      at: now,
+      reason: cleanReason || 'user-paused',
+      ...(existing && existing.bucket !== 'blocked' ? { prevBucket: existing.bucket, prevReason: existing.reason || '' } : {})
+    }
     nextState.items = nextState.items.map(it => (
       Number(it.number) === num && it.bucket !== 'excluded'
         ? { ...it, bucket: 'blocked', reason: 'paused' }
         : it
     ))
   } else if (action === 'resume') {
+    const prevPause = nextState.pausedPrs[String(num)]
     delete nextState.pausedPrs[String(num)]
     delete nextState.dispatchedPrs[String(num)]
+    nextState.items = nextState.items.map(it => {
+      if (Number(it.number) !== num || it.bucket !== 'blocked' || it.reason !== 'paused') return it
+      const restoredBucket = prevPause?.prevBucket || (Array.isArray(it.actionKinds) && it.actionKinds.length > 0 ? 'actionable' : 'blocked')
+      const restoredReason = prevPause?.prevReason || (Array.isArray(it.actionKinds) && it.actionKinds[0]) || it.reason
+      return { ...it, bucket: restoredBucket, reason: restoredReason }
+    })
   } else if (action === 'prioritize') {
     nextState.priorityPrs = [num, ...nextState.priorityPrs.filter(n => n !== num)]
   } else if (action === 'exclude') {
@@ -478,6 +490,74 @@ function selectNextActionablePr(state, config, now = Date.now(), { force = false
     if (nonColliding) return nonColliding
   }
   return eligible[0]
+}
+
+function summarizeActionableQueue(state, config, now = Date.now(), { allowPush } = {}) {
+  const effectiveAllowPush = typeof allowPush === 'boolean'
+    ? allowPush
+    : (state?.batch?.active ? Boolean(state.batch.allowPush) : Boolean(config?.allowPush))
+  const slots = Array.isArray(state?.slots) ? state.slots : []
+  const running = slots.filter(s => s && (s.status === 'running' || s.status === 'preparing')).length
+  const busyPrs = new Set(slots.filter(s => s && s.status !== 'idle' && s.pr).map(s => Number(s.pr)))
+  const excludedSet = new Set((config?.excludedPrs || []).map(Number))
+  const autoExcludedSet = new Set((config?.autoAvoidExternalPrTriggers !== false ? (state?.autoExcludedPrs || []) : []).map(Number))
+  const managedList = Array.isArray(config?.managedPrs) ? config.managedPrs.map(Number).filter(n => Number.isFinite(n) && n >= 1) : []
+  const managedSet = managedList.length > 0 ? new Set(managedList) : null
+  const pausedMap = state?.pausedPrs || {}
+  const items = Array.isArray(state?.items) ? state.items : []
+
+  let totalActionable = 0
+  let activeActionable = 0
+  let eligible = 0
+  let debounced = 0
+  let suppressed = 0
+
+  for (const item of items) {
+    if (!item || item.bucket !== 'actionable') continue
+    totalActionable++
+    const num = Number(item.number)
+    if (busyPrs.has(num)) {
+      activeActionable++
+      continue
+    }
+    if (
+      excludedSet.has(num) ||
+      autoExcludedSet.has(num) ||
+      (managedSet && !managedSet.has(num)) ||
+      Object.prototype.hasOwnProperty.call(pausedMap, String(num))
+    ) {
+      suppressed++
+      continue
+    }
+    if (isPrDebounced(state, config, item, now, { allowPush: effectiveAllowPush })) {
+      debounced++
+      continue
+    }
+    eligible++
+  }
+
+  return {
+    totalActionable,
+    running,
+    activeActionable,
+    eligible,
+    debounced,
+    suppressed
+  }
+}
+
+function formatBadgePayload(state, config, now = Date.now()) {
+  const q = summarizeActionableQueue(state, config, now)
+  if (q.running > 0 && q.eligible > 0) {
+    return { type: 'badge', unread: true, summary: `运行中 ${q.running} · 待派发 ${q.eligible}` }
+  }
+  if (q.running > 0) {
+    return { type: 'badge', unread: true, summary: `运行中 ${q.running}` }
+  }
+  if (q.eligible > 0) {
+    return { type: 'badge', unread: true, summary: `待派发 ${q.eligible} 条 PR` }
+  }
+  return { type: 'badge', unread: false }
 }
 
 function formatTaskTitle({ repo = '', pr, slotId = '' } = {}) {
@@ -674,17 +754,18 @@ function createRuntime(host, options = {}) {
     return null
   }
 
-  async function updateBadge() {
-    const counts = summarizeBuckets(state.items)
-    if (counts.actionable > 0) {
-      await sendHost({
-        type: 'badge',
-        unread: true,
-        summary: `${counts.actionable} 条 PR 待修`
-      })
-    } else {
-      await sendHost({ type: 'badge', unread: false })
+  let lastBadgeKey = null
+  async function updateBadge({ force = false } = {}) {
+    const payload = formatBadgePayload(state, config, nowFn())
+    const key = payload.unread ? `1:${payload.summary || ''}` : '0'
+    if (!force && lastBadgeKey === key) return payload
+    if (!force && lastBadgeKey === null && !payload.unread) {
+      lastBadgeKey = key
+      return payload
     }
+    lastBadgeKey = key
+    await sendHost(payload)
+    return payload
   }
 
   async function notifyUser(text, tone = 'info') {
@@ -706,6 +787,7 @@ function createRuntime(host, options = {}) {
     state.batch = { ...defaultBatch(), ...(state.batch || {}) }
     state.recentRuns = Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 20) : []
     loaded = true
+    await updateBadge()
     if (options.enableTimer !== false) {
       rescheduleTimer()
       ensureSlotWatchTimer()
@@ -715,6 +797,7 @@ function createRuntime(host, options = {}) {
   async function persist() {
     state.slots = ensureSlots(state.slots, config.slotCount)
     await kvStore.writeAll(config, state)
+    await updateBadge()
     if (bc) bc.postMessage({ type: 'state', state: publicSnapshot('all') })
   }
 
@@ -740,6 +823,7 @@ function createRuntime(host, options = {}) {
       totalOpenPrs: state.totalOpenPrs,
       autoExcludedPrs: Array.isArray(state.autoExcludedPrs) ? state.autoExcludedPrs : [],
       counts: summarizeBuckets(state.items),
+      queueSummary: summarizeActionableQueue(state, config, nowFn()),
       slots: ensureSlots(state.slots, config.slotCount),
       batch: { ...defaultBatch(), ...(state.batch || {}) },
       recentRuns: Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 20) : [],
@@ -1007,7 +1091,6 @@ function createRuntime(host, options = {}) {
       state.collisions = data.collisions || []
       state.phase = config.autoDispatch ? 'phase2-auto' : 'phase1-readonly'
       await persist()
-      await updateBadge()
 
       return {
         ok: true,
@@ -1428,6 +1511,7 @@ function createRuntime(host, options = {}) {
         await notifyUser(`织梭连续批处理结束：已处理 ${batchDoneCount} 条 PR（${filled.lastStop?.reason || filled.lastStop?.errorCode || '无更多待修 PR'}）`, 'info')
       }
     }
+    await updateBadge()
     ensureSlotWatchTimer()
     return { reconciled, advanced, advancedList }
   }
@@ -1507,6 +1591,7 @@ function createRuntime(host, options = {}) {
     await load()
     if (name === 'shuttle_status') {
       await reconcileActiveSlots(callId)
+      await updateBadge()
       const bucket = args && typeof args.bucket === 'string' ? args.bucket : 'all'
       return { ok: true, ...publicSnapshot(bucket) }
     }
@@ -1524,7 +1609,6 @@ function createRuntime(host, options = {}) {
       config = res.config
       state = res.state
       await persist()
-      await updateBadge()
       return {
         ok: true,
         action: res.action,
@@ -1748,6 +1832,8 @@ if (typeof module !== 'undefined' && module.exports) {
     resolveEffectiveWorktreeRoot,
     isPrDebounced,
     selectNextActionablePr,
+    summarizeActionableQueue,
+    formatBadgePayload,
     buildFixPrompt,
     parseFixReceipt,
     HOST_RESERVED_ERROR_CODES,
