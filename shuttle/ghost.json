@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -140,5 +140,5 @@
       }
     }
   ],
-  "releaseNotes": "落地 Phase 1 零 Token 批量 GraphQL 扫描、12 小时稳定指纹防抖与同文件兄弟 PR 碰撞检测；新增 Phase 2 1–2 个可复用 Worktree 热槽位切换与单 PR 短轮次修复派发工具 shuttle_dispatch；修复 /kv 持久化、宿主模型选择器及 /app-context 语言跟随，并加强 GitHub Release 自动更新校验。"
+  "releaseNotes": "0.2.1：修复电子脑 tool-call 读取 msg.tool 与 tool-result 载荷格式（补齐 ok 布尔值、扁平化 errorCode/message 并避开宿主保留错误码），确保所有对话工具正常返回并补齐协议单测。"
 }

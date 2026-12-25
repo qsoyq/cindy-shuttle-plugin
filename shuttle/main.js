@@ -947,21 +947,70 @@ function createRuntime(host, options = {}) {
   }
 }
 
-if (typeof cindy !== 'undefined' && cindy && typeof cindy.onHostMessage === 'function') {
-  const runtime = createRuntime(cindy)
-  cindy.onHostMessage(async (msg) => {
+const HOST_RESERVED_ERROR_CODES = new Set([
+  'GHOST_NOT_FOUND',
+  'GHOST_NAMESPACE_MISMATCH',
+  'GHOST_ASLEEP',
+  'GHOST_CRASHED',
+  'TIMEOUT',
+  'INTERNAL'
+])
+
+function sanitizeErrorCode(code) {
+  const raw = typeof code === 'string' ? code.trim().toUpperCase() : ''
+  if (!raw || HOST_RESERVED_ERROR_CODES.has(raw) || !/^[A-Z][A-Z0-9_]{0,63}$/.test(raw)) {
+    return 'SHUTTLE_ERROR'
+  }
+  return raw
+}
+
+function formatToolResultMessage(callId, outcome) {
+  if (outcome && typeof outcome === 'object' && outcome.ok === false) {
+    const message = typeof outcome.message === 'string' && outcome.message.trim()
+      ? outcome.message.trim()
+      : 'Shuttle tool failed. Check Shuttle settings and try again.'
+    return {
+      type: 'tool-result',
+      callId,
+      ok: false,
+      errorCode: sanitizeErrorCode(outcome.errorCode || outcome.code),
+      message
+    }
+  }
+  return {
+    type: 'tool-result',
+    callId,
+    ok: true,
+    result: outcome
+  }
+}
+
+function bindHostMessages(runtime, host) {
+  if (!host || typeof host.onHostMessage !== 'function') return
+  host.onHostMessage(async (msg) => {
     if (!msg || msg.type !== 'tool-call') return
+    const toolName = typeof msg.tool === 'string' && msg.tool ? msg.tool : msg.name
     try {
-      const result = await runtime.handleTool(msg.name, msg.args || {}, msg.callId)
-      cindy.send({ type: 'tool-result', callId: msg.callId, result })
+      const result = await runtime.handleTool(toolName, msg.args || {}, msg.callId)
+      await host.send(formatToolResultMessage(msg.callId, result))
     } catch (err) {
-      cindy.send({
+      const message = err && typeof err.message === 'string' && err.message.trim()
+        ? err.message.trim()
+        : 'Shuttle encountered an unexpected error. Open Shuttle settings or retry.'
+      await host.send({
         type: 'tool-result',
         callId: msg.callId,
-        error: { code: err.code || 'INTERNAL', message: err.message || String(err) }
+        ok: false,
+        errorCode: sanitizeErrorCode(err?.errorCode || err?.code),
+        message
       })
     }
   })
+}
+
+if (typeof cindy !== 'undefined' && cindy && typeof cindy.onHostMessage === 'function') {
+  const runtime = createRuntime(cindy)
+  bindHostMessages(runtime, cindy)
   runtime.load().catch(() => {})
 }
 
@@ -980,6 +1029,10 @@ if (typeof module !== 'undefined' && module.exports) {
     selectNextActionablePr,
     buildFixPrompt,
     parseFixReceipt,
+    HOST_RESERVED_ERROR_CODES,
+    sanitizeErrorCode,
+    formatToolResultMessage,
+    bindHostMessages,
     createRuntime
   }
 }

@@ -482,3 +482,76 @@ test('main runtime handles /kv persistence, Phase 1 scan, Phase 2 serial dispatc
     rt.dispose()
   }
 })
+
+test('bindHostMessages reads msg.tool and emits valid Cindy tool-result payloads for success, business error, and reserved error codes', async () => {
+  const sent = []
+  let listener = null
+  const host = {
+    onHostMessage(fn) { listener = fn },
+    async send(msg) { sent.push(msg); return { ok: true } }
+  }
+  const fakeFetch = async (url, init) => {
+    if (url === '/kv' && (!init || init.method === 'GET')) {
+      return { ok: true, status: 200, async json() { return {} } }
+    }
+    if (url === '/kv' && init?.method === 'PUT') {
+      return { ok: true, status: 204 }
+    }
+    return { ok: false, status: 404 }
+  }
+
+  const rt = main.createRuntime(host, { fetch: fakeFetch, enableTimer: false })
+  try {
+    main.bindHostMessages(rt, host)
+    assert.equal(typeof listener, 'function')
+
+    // Non tool-call messages are ignored.
+    await listener({ type: 'host-context-changed', context: { locale: 'zh-CN' } })
+    assert.equal(sent.length, 0)
+
+    // 1. Cindy host sends tool name in msg.tool (without msg.name).
+    await listener({ type: 'tool-call', callId: 'call-status-1', tool: 'shuttle_status', args: {} })
+    const okReply = sent.at(-1)
+    assert.equal(okReply.type, 'tool-result')
+    assert.equal(okReply.callId, 'call-status-1')
+    assert.equal(okReply.ok, true)
+    assert.equal('error' in okReply, false)
+    assert.equal(okReply.result.counts.actionable, 0)
+
+    // 2. Business error ({ ok: false, errorCode, message }) maps to flat Cindy error payload.
+    await listener({ type: 'tool-call', callId: 'call-scan-1', tool: 'shuttle_scan', args: {} })
+    const bizErr = sent.at(-1)
+    assert.equal(bizErr.type, 'tool-result')
+    assert.equal(bizErr.callId, 'call-scan-1')
+    assert.equal(bizErr.ok, false)
+    assert.equal(bizErr.errorCode, 'REPO_NOT_CONFIGURED')
+    assert.match(bizErr.message, /Target repository is not configured/i)
+    assert.equal('error' in bizErr, false)
+
+    // 3. Thrown error with host-reserved code (INTERNAL / TIMEOUT) is sanitized to SHUTTLE_ERROR.
+    const throwingRuntime = {
+      async handleTool() {
+        throw Object.assign(new Error('Worker pipe broken'), { code: 'INTERNAL' })
+      }
+    }
+    let throwListener = null
+    const throwSent = []
+    main.bindHostMessages(throwingRuntime, {
+      onHostMessage(fn) { throwListener = fn },
+      async send(msg) { throwSent.push(msg); return { ok: true } }
+    })
+    await throwListener({ type: 'tool-call', callId: 'call-throw-1', tool: 'shuttle_status', args: {} })
+    assert.deepEqual(throwSent[0], {
+      type: 'tool-result',
+      callId: 'call-throw-1',
+      ok: false,
+      errorCode: 'SHUTTLE_ERROR',
+      message: 'Worker pipe broken'
+    })
+    assert.equal(main.sanitizeErrorCode('TIMEOUT'), 'SHUTTLE_ERROR')
+    assert.equal(main.sanitizeErrorCode('GHOST_CRASHED'), 'SHUTTLE_ERROR')
+    assert.equal(main.sanitizeErrorCode('CUSTOM_CODE'), 'CUSTOM_CODE')
+  } finally {
+    rt.dispose()
+  }
+})
