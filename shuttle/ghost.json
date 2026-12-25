@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -174,5 +174,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.14（自 0.2.1 累计发布）：\n- 批量派发与槽位调度：支持 1–2 个复用槽位并发续派与不限数量全仓批处理（batchCount: 0），支持对话内 shuttle_configure 配置、白名单 managedPrs、自动零 Token 避让活跃外部 prTrigger、独立槽位目录隔离，以及任务标题长度安全截断。\n- 会话模式与模型路由：新增 unattended（无人值守后台隐藏/异常浮出）与 debug（侧边栏可见/正常自动归档）会话模式；支持智能路由（modelGroup）透传与真实名称展示、reasoning effort 快捷调整及权限档位前置校验。\n- 通用无仓库特化策略：收敛默认 holdLabels 为通用标签（do-not-merge / wip / on-hold），新增可选 holdPatterns 与 policyPrompt 预设，具体语义由 Agent 灵活判定。\n- PR 指纹与防抖可靠性加固：dispatchedPrs 记录 allowPush 与终态 outcome/status（切到 allowPush: true 时不再误跳过未推送 PR）；GraphQL 提升至 contexts(first: 100) / reviewThreads(first: 100) 并支持超限按需分页补拉；指纹纳入未解决线程评论数、线程/评论最新 updatedAt 与描述哈希（捕获行内回复与编辑评论且不引入 PR 顶层 updatedAt）；baseline_wait 采用 2h 复查冷却，异常失败采用 15/30/60/120 分钟指数退避冷却。"
+  "releaseNotes": "0.2.15：优化插件列表徽标与状态面板的动态待修摘要——不再展示上次扫描的原始 actionable 总数，改为实时区分并展示「运行中 X · 待派发 Y」「运行中 X」「待派发 Y 条 PR」，当全部待修 PR 已推送、进入冷却或被暂停/排除时自动清空未读红点；在启动恢复、派发、槽位回收、队列控制、配置变更与冷却到期时实时刷新徽标，并在 shuttle_status 与状态面板补充 queueSummary 分项展示。"
 }

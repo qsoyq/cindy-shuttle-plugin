@@ -61,7 +61,8 @@
       openSession: '打开会话', openFailed: '打开会话失败：', archivedTag: '已归档', revealedTag: '已浮出',
       queueTitle: '待跟进队列', emptyQueue: '当前没有待修或等待 CI 的 PR。',
       scanNow: '立即扫描', scanning: '扫描中…',
-      b_actionable: '待修', b_waiting_ci: '等 CI', b_waiting_human: '等人工', b_blocked: '已暂停', b_ready: '就绪', b_excluded: '已排除'
+      b_actionable: '待修', b_waiting_ci: '等 CI', b_waiting_human: '等人工', b_blocked: '已暂停', b_ready: '就绪', b_excluded: '已排除',
+      q_running: '运行中', q_eligible: '待派发', q_cooldown: '冷却'
     },
     en: {
       saved: 'Saved', saving: 'Saving…', saveFailed: 'Save failed: ', loading: 'Loading…', loadFailed: 'Load failed: ',
@@ -121,7 +122,8 @@
       openSession: 'Open', openFailed: 'Open failed: ', archivedTag: 'archived', revealedTag: 'revealed',
       queueTitle: 'Queue', emptyQueue: 'No actionable or waiting-CI PRs right now.',
       scanNow: 'Scan now', scanning: 'Scanning…',
-      b_actionable: 'Actionable', b_waiting_ci: 'Waiting CI', b_waiting_human: 'Waiting Human', b_blocked: 'Paused', b_ready: 'Ready', b_excluded: 'Excluded'
+      b_actionable: 'Actionable', b_waiting_ci: 'Waiting CI', b_waiting_human: 'Waiting Human', b_blocked: 'Paused', b_ready: 'Ready', b_excluded: 'Excluded',
+      q_running: 'Running', q_eligible: 'Pending', q_cooldown: 'Cooldown'
     }
   }
 
