@@ -1,19 +1,63 @@
 {
   "name": "Shuttle",
   "description": "Serially follow up many GitHub pull requests through 1–2 reusable worktree slots with zero-token batch scanning, stable fingerprinting, and focused short fix rounds.",
-  "whenToUse": "Check batch PR follow-up queue and worktree slot status, run a read-only batch PR scan, or pause, resume, prioritize, or exclude specific PRs from chat.",
+  "whenToUse": "Check batch PR follow-up queue and worktree slot status, run a read-only batch PR scan, dispatch a focused single-PR fix round, or pause, resume, prioritize, exclude, or release a specific PR slot from chat.",
   "panel": {
     "title": "Shuttle"
   },
   "tools": {
     "shuttle_status": {
-      "description": "Read Shuttle's queue summary, bucket counts, 1–2 reusable worktree slot status, and configuration overview. Read-only; does not scan or modify repositories."
+      "description": "Read Shuttle's queue summary, bucket counts, 1–2 reusable worktree slot status, stable fingerprint debounce state, and configuration overview. Read-only; does not scan or modify repositories.",
+      "parameters": {
+        "/properties/bucket": {
+          "description": "Optional bucket filter for the returned PR list; defaults to all."
+        }
+      }
     },
     "shuttle_scan": {
-      "description": "Run an immediate zero-token read-only batch PR scan and stable fingerprint check to refresh queue buckets without starting fix tasks or touching worktrees."
+      "description": "Run an immediate zero-token batched GraphQL read-only PR scan, 12-hour stable fingerprint debounce check, and sibling PR file-collision check without starting fix tasks or touching worktrees.",
+      "parameters": {
+        "/properties/repo": {
+          "description": "Optional owner/repo override; defaults to the configured target repository."
+        },
+        "/properties/author": {
+          "description": "Optional GitHub author login filter; defaults to the configured PR author."
+        },
+        "/properties/force": {
+          "description": "Optional: when true, bypass the 12-hour stable fingerprint debounce window."
+        }
+      }
     },
     "shuttle_control": {
-      "description": "Control a single PR in the queue directly from chat (pause, resume, prioritize, exclude, or include) without opening the UI panel."
+      "description": "Control a single PR in the queue directly from chat (pause, resume, prioritize, exclude, include, or manually release a slot) without opening the UI panel.",
+      "parameters": {
+        "/properties/action": {
+          "description": "Queue control action to apply."
+        },
+        "/properties/pr": {
+          "description": "Target PR number."
+        },
+        "/properties/reason": {
+          "description": "Optional reason recorded with the queue control change."
+        }
+      }
+    },
+    "shuttle_dispatch": {
+      "description": "Prepare a reusable worktree hot slot and dispatch a focused short fix round for the next (or specified) actionable PR; pass dryRun: true to preview the switch plan and prompt without modifying worktrees.",
+      "parameters": {
+        "/properties/pr": {
+          "description": "Optional specific PR number to fix; defaults to the highest-priority eligible actionable PR."
+        },
+        "/properties/dryRun": {
+          "description": "Optional: when true, return the worktree switch plan and fix prompt without modifying worktrees or creating a task."
+        },
+        "/properties/allowPush": {
+          "description": "Optional: authorize --force-with-lease push after verification; defaults to the configured allowPush setting."
+        },
+        "/properties/force": {
+          "description": "Optional: when true, bypass per-PR 12-hour fingerprint debounce."
+        }
+      }
     }
   }
 }

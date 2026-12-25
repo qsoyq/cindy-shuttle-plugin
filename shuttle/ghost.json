@@ -3,11 +3,11 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
-  "whenToUse": "查看批量 PR 跟进队列与槽位状态、执行只读 PR 批量扫描，或在对话中暂停、恢复、插队和排除特定 PR。",
+  "whenToUse": "查看批量 PR 跟进队列与槽位状态、执行只读 PR 批量扫描、派发单 PR 短轮次修复，或在对话中暂停、恢复、插队、排除和释放特定 PR 槽位。",
   "icon": "icon.png",
   "entry": "main.js",
   "launch": "resident",
@@ -50,7 +50,7 @@
     {
       "name": "shuttle_status",
       "approval": "auto",
-      "description": "读取织梭的队列概览、各分桶 PR 数量、1–2 个工作树槽位占用与配置摘要。只读，不发起扫描或改动仓库。",
+      "description": "读取织梭的队列概览、各分桶 PR 数量、1–2 个工作树槽位占用、稳定指纹防抖状态与配置摘要。只读，不发起扫描或改动仓库。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -66,13 +66,21 @@
     {
       "name": "shuttle_scan",
       "approval": "auto",
-      "description": "立即运行一次零 Token 只读批量扫描与稳定指纹核对，刷新 PR 分桶队列。不创建修复任务，不改动 Git 工作树。",
+      "description": "立即运行一次零 Token 批量 GraphQL 只读扫描、12 小时稳定指纹防抖核对与同文件兄弟 PR 碰撞检测，刷新 PR 分桶队列。不创建修复任务，不改动 Git 工作树。",
       "parameters": {
         "type": "object",
         "properties": {
           "repo": {
             "type": "string",
             "description": "可选：指定 owner/repo，默认使用设置中的目标仓库。"
+          },
+          "author": {
+            "type": "string",
+            "description": "可选：筛选 PR 作者登录名，默认使用设置中的 PR 作者。"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "可选：为 true 时忽略 12 小时稳定指纹防抖窗口，标记本次结果为未防抖。"
           }
         },
         "additionalProperties": false
@@ -80,13 +88,13 @@
     },
     {
       "name": "shuttle_control",
-      "description": "在对话中直接控制单条 PR 的队列状态（暂停、恢复、置顶插队或加入排除列表），无需打开插件面板手动操作。",
+      "description": "在对话中直接控制单条 PR 的队列状态（暂停、恢复、置顶插队、加入/移出排除列表或手动释放槽位），无需打开插件面板手动操作。",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["pause", "resume", "prioritize", "exclude", "include"],
+            "enum": ["pause", "resume", "prioritize", "exclude", "include", "release_slot"],
             "description": "要执行的队列控制动作。"
           },
           "pr": {
@@ -97,13 +105,40 @@
           "reason": {
             "type": "string",
             "maxLength": 240,
-            "description": "可选：暂停、排除或插队原因，记录于队列状态中。"
+            "description": "可选：暂停、排除、插队或释放槽位原因，记录于队列状态中。"
           }
         },
         "required": ["action", "pr"],
         "additionalProperties": false
       }
+    },
+    {
+      "name": "shuttle_dispatch",
+      "description": "为下一条（或指定的）待修 PR 准备一个可复用工作树热槽位并派发短轮次聚焦修复任务；传 dryRun: true 可仅预演槽位切换计划与修复提示词而不改动工作树。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pr": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "可选：指定要修复的 PR 编号；省略时按优先级选择下一条未防抖的待修 PR。"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "可选：为 true 时仅返回工作树切换计划与修复提示词，不切换工作树也不创建任务。"
+          },
+          "allowPush": {
+            "type": "boolean",
+            "description": "可选：是否授权本轮修复在验证通过后使用 --force-with-lease 推送，默认跟随设置中的推送开关。"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "可选：为 true 时忽略该 PR 的 12 小时同指纹防抖限制。"
+          }
+        },
+        "additionalProperties": false
+      }
     }
   ],
-  "releaseNotes": "0.1.0：初始化织梭 Shuttle 插件骨架、最小权限声明、零 Token Node 工作进程接口（稳定指纹、PR 分桶、Worktree 热槽位切换计划）、随包执行技能与打包发布流水线。"
+  "releaseNotes": "落地 Phase 1 零 Token 批量 GraphQL 扫描、12 小时稳定指纹防抖与同文件兄弟 PR 碰撞检测；新增 Phase 2 1–2 个可复用 Worktree 热槽位切换与单 PR 短轮次修复派发工具 shuttle_dispatch；修复 /kv 持久化、宿主模型选择器及 /app-context 语言跟随，并加强 GitHub Release 自动更新校验。"
 }

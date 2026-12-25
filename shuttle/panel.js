@@ -4,8 +4,7 @@
   var UI = window.ShuttleUI
   var t = UI.t, el = UI.el
   var $ = function (s) { return document.querySelector(s) }
-
-  Array.prototype.forEach.call(document.querySelectorAll('[data-t]'), function (n) { n.textContent = t(n.getAttribute('data-t')) })
+  var lastState = null
 
   function setStatus(text, warn) {
     var s = $('#status')
@@ -15,25 +14,65 @@
 
   function render(state) {
     if (!state) return
+    lastState = state
     var cfg = state.config || {}
-    $('#repo').textContent = cfg.repo || t('unset')
-    $('#phase').textContent = state.phase || 'scaffold'
+    $('#repo').textContent = cfg.repo ? (cfg.author ? cfg.repo + ' (@' + cfg.author + ')' : cfg.repo) : t('unset')
+    $('#phase').textContent = state.phase || 'ready'
     $('#model').textContent = state.routeLabel || t('modelNone')
     $('#lastScan').textContent = UI.fmtTime(state.lastScanAt)
+
+    var fp = state.lastFingerprint || '—'
+    if (state.lastDebounce) {
+      fp += ' · ' + (state.lastDebounce.debounced ? t('debouncedTag') : t('changedTag'))
+    }
+    $('#fingerprint').textContent = fp
 
     var buckets = $('#buckets')
     buckets.textContent = ''
     var counts = state.counts || {}
     ;['actionable', 'waiting_ci', 'waiting_human', 'blocked', 'ready', 'excluded'].forEach(function (key) {
-      buckets.appendChild(el('span', { class: 'badge', text: t('b_' + key) + ' ' + (counts[key] || 0) }))
+      var cls = 'badge' + (key === 'actionable' && counts[key] > 0 ? ' actionable' : '')
+      buckets.appendChild(el('span', { class: cls, text: t('b_' + key) + ' ' + (counts[key] || 0) }))
     })
 
     var slots = $('#slots')
     slots.textContent = ''
     ;(state.slots || []).forEach(function (slot) {
-      var line = slot.id + ' · ' + (slot.status || 'idle') + (slot.pr ? ' · PR #' + slot.pr : '')
-      slots.appendChild(el('div', { text: line }))
+      var parts = [slot.id, slot.status || 'idle']
+      if (slot.pr) parts.push('PR #' + slot.pr)
+      if (slot.branch) parts.push(slot.branch)
+      if (slot.lastOutcome && slot.status === 'idle') parts.push('last: ' + slot.lastOutcome)
+      slots.appendChild(el('div', { text: parts.join(' · ') }))
     })
+
+    var queue = $('#queue')
+    queue.textContent = ''
+    var highlighted = (state.items || []).filter(function (it) {
+      return it.bucket === 'actionable' || it.bucket === 'waiting_ci' || it.bucket === 'ready'
+    }).slice(0, 12)
+
+    if (highlighted.length === 0) {
+      queue.appendChild(el('div', { class: 'hint', text: t('emptyQueue') }))
+    } else {
+      highlighted.forEach(function (it) {
+        var metaParts = [t('b_' + it.bucket), it.reason || '']
+        if (it.failedChecks && it.failedChecks.length) metaParts.push('CI: ' + it.failedChecks.slice(0, 3).join(', '))
+        if (it.unresolvedThreads > 0) metaParts.push('threads: ' + it.unresolvedThreads)
+        if (it.siblingPrs && it.siblingPrs.length) {
+          metaParts.push(t('siblingsPrefix') + it.siblingPrs.slice(0, 4).map(function (n) { return '#' + n }).join(', '))
+        }
+        queue.appendChild(el('div', { class: 'pr-row' }, [
+          el('div', { class: 'pr-head' }, [
+            el('strong', { text: '#' + it.number }),
+            el('span', { class: 'pr-title', text: it.title || '' }),
+            el('span', { class: 'badge' + (it.bucket === 'actionable' ? ' actionable' : ''), text: t('b_' + it.bucket) })
+          ]),
+          el('div', { class: 'pr-meta', text: metaParts.filter(Boolean).join(' · ') })
+        ]))
+      })
+    }
+
+    if (state.lastError) setStatus(state.lastError, true)
   }
 
   function load() {
@@ -45,8 +84,11 @@
   $('#scan').addEventListener('click', function () {
     $('#scan').disabled = true
     $('#scan').textContent = t('scanning')
-    UI.request('scan-now', {}, 30000)
-      .then(function (res) { setStatus(res && res.note ? res.note : '') })
+    UI.request('scan-now', {}, 95000)
+      .then(function (res) {
+        if (res && !res.ok) setStatus(res.message || res.errorCode, true)
+        else setStatus('')
+      })
       .catch(function (err) { setStatus(err.code || err.message, true) })
       .finally(function () {
         $('#scan').disabled = false
@@ -56,5 +98,8 @@
   })
 
   UI.onState(render)
-  load()
+  UI.initLocale().then(function () {
+    if (lastState) render(lastState)
+    return load()
+  })
 })()

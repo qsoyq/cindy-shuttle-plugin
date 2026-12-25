@@ -1,4 +1,3 @@
-:root { color-scheme: light dark; }
 body { margin: 0; font: 13px/1.5 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); color: var(--text-primary, inherit); }
 .wrap { padding: 12px 14px; display: flex; flex-direction: column; gap: 14px; }
 .section { display: flex; flex-direction: column; gap: 6px; }
@@ -14,12 +13,19 @@ button:disabled { opacity: .55; cursor: default; }
 input[type=text], input[type=number], textarea { font: inherit; color: inherit; background: var(--surface, transparent);
   border: 1px solid var(--border-default, #d9d9d4); border-radius: 6px; padding: 4px 8px; }
 input[type=text] { width: 100%; box-sizing: border-box; }
-input[type=number] { width: 90px; }
+input[type=number] { width: 84px; }
 textarea { width: 100%; min-height: 56px; resize: vertical; box-sizing: border-box; }
+label.toggle { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .model { padding: 6px 8px; border-radius: 6px; border: 1px dashed var(--border-default, #d9d9d4); word-break: break-all; }
 .card { border: 1px solid var(--border-default, #d9d9d4); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 10px; }
 .kv span:nth-child(odd) { color: var(--text-secondary, #777); }
 .badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--border-default, #d9d9d4); }
+.badge.actionable { border-color: var(--accent, #7a4f30); font-weight: 600; }
 .buckets { display: flex; flex-wrap: wrap; gap: 6px; }
+.pr-list { display: flex; flex-direction: column; gap: 6px; }
+.pr-row { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border-default, #d9d9d4); }
+.pr-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pr-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-meta { font-size: 11px; color: var(--text-secondary, #777); }
 [hidden] { display: none !important; }

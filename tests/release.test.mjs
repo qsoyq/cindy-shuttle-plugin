@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createZipArchive } from '../scripts/package.mjs'
 import {
   buildReleaseNotes,
   compareSemver,
@@ -15,11 +15,18 @@ import {
 
 const currentManifest = JSON.parse(readFileSync('shuttle/ghost.json', 'utf8'))
 
-test('current shuttle/ghost.json satisfies release manifest requirements', () => {
+test('current shuttle/ghost.json satisfies release and githubRelease auto-update requirements', () => {
   const info = validateManifest(currentManifest)
   assert.equal(info.id, 'shuttle')
+  assert.equal(info.githubRelease, 'qsoyq/cindy-shuttle-plugin')
+  assert.ok(currentManifest.settingsHtml, 'githubRelease requires settingsHtml')
   assert.ok(parseSemver(info.version))
   assert.ok(info.releaseNotes.length > 0)
+
+  assert.throws(
+    () => validateManifest({ ...currentManifest, settingsHtml: undefined }),
+    /githubRelease requires settingsHtml/
+  )
 })
 
 test('semver parser and comparator enforce strict versions and prerelease precedence', () => {
@@ -73,20 +80,25 @@ test('evaluateRelease publishes only on strictly newer version with no existing 
   }).reason, 'tag_exists')
 })
 
-test('verifyPackageAsset checks zip integrity, embedded ghost.json parity and sha256', () => {
+test('verifyPackageAsset checks zip integrity, embedded ghost.json parity, githubRelease repo, and sha256', () => {
   const dir = mkdtempSync(join(tmpdir(), 'shuttle-release-test-'))
   try {
-    writeFileSync(join(dir, 'ghost.json'), JSON.stringify({ id: 'shuttle', version: '0.2.0' }))
+    const manifest020 = { ...currentManifest, version: '0.2.0' }
+    writeFileSync(join(dir, 'ghost.json'), JSON.stringify(manifest020))
     const goodZip = join(dir, 'shuttle-0.2.0.cindy')
-    execFileSync('zip', ['-Xq', goodZip, 'ghost.json'], { cwd: dir })
+    createZipArchive(goodZip, ['ghost.json'], dir)
 
-    const verified = verifyPackageAsset(goodZip, { ...currentManifest, version: '0.2.0' })
+    const verified = verifyPackageAsset(goodZip, manifest020, { expectedRepo: 'qsoyq/cindy-shuttle-plugin' })
     assert.match(verified.sha256, /^[0-9a-f]{64}$/)
     assert.ok(verified.size > 0)
 
     assert.throws(
       () => verifyPackageAsset(goodZip, { ...currentManifest, version: '0.2.1' }),
       /Package manifest mismatch/
+    )
+    assert.throws(
+      () => verifyPackageAsset(goodZip, manifest020, { expectedRepo: 'other/repo' }),
+      /githubRelease repository mismatch/
     )
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -101,7 +113,7 @@ test('buildReleaseNotes formats manifest notes, asset, sha256 and optional gener
     tag: `v${currentManifest.version}`,
     assetName: `shuttle-${currentManifest.version}.cindy`,
     sha256: sha,
-    generatedNotes: "## What's Changed\n* Init scaffold"
+    generatedNotes: "## What's Changed\n* Phase 1 & 2"
   })
   assert.match(notes, /### 更新内容/)
   assert.ok(notes.includes(currentManifest.releaseNotes))

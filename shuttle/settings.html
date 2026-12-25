@@ -15,10 +15,13 @@
     </div>
     <div class="section">
       <h3 data-t="slotTitle"></h3>
+      <input type="text" id="repoPath" data-ph="repoPathPlaceholder">
       <input type="text" id="worktreeRoot" data-ph="worktreePlaceholder">
+      <input type="text" id="installCommand" data-ph="installCmdPlaceholder">
       <div class="row">
         <label class="row"><span data-t="slotCountLabel"></span><input type="number" id="slotCount" min="1" max="2" value="1"></label>
         <label class="row"><span data-t="intervalLabel"></span><input type="number" id="intervalMinutes" min="5" max="1440" value="15"></label>
+        <label class="row"><span data-t="debounceLabel"></span><input type="number" id="debounceHours" min="0" max="168" step="0.5" value="12"></label>
       </div>
       <div class="hint" data-t="slotHint"></div>
     </div>
@@ -26,6 +29,8 @@
       <h3 data-t="policyTitle"></h3>
       <input type="text" id="holdLabels" data-ph="holdLabelsPlaceholder">
       <input type="text" id="excludedPrs" data-ph="excludedPlaceholder">
+      <label class="toggle"><input type="checkbox" id="autoDispatch"><span data-t="autoDispatchLabel"></span></label>
+      <label class="toggle"><input type="checkbox" id="allowPush"><span data-t="allowPushLabel"></span></label>
     </div>
     <div class="section">
       <h3 data-t="modelTitle"></h3>

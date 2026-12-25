@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 const ZERO_SHA = '0000000000000000000000000000000000000000'
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/
 const ID_RE = /^[a-z0-9-]+$/
+const GITHUB_REPO_RE = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i
 const MANIFEST_PATH = 'shuttle/ghost.json'
 
 export function parseSemver(version) {
@@ -62,12 +63,25 @@ export function validateManifest(manifest) {
     throw Error('Manifest minCindyVersion is required')
   if (typeof manifest.releaseNotes !== 'string' || !manifest.releaseNotes.trim())
     throw Error('Manifest releaseNotes must be a non-empty string')
+
+  let githubRelease = null
+  if (manifest.githubRelease !== undefined) {
+    if (typeof manifest.settingsHtml !== 'string' || !manifest.settingsHtml.trim()) {
+      throw Error('Manifest githubRelease requires settingsHtml to enable Cindy desktop auto-updates')
+    }
+    if (typeof manifest.githubRelease !== 'string' || !GITHUB_REPO_RE.test(manifest.githubRelease) || /\/(?:\.|\.\.)$/.test(manifest.githubRelease)) {
+      throw Error(`Invalid manifest githubRelease repository: ${manifest.githubRelease}`)
+    }
+    githubRelease = manifest.githubRelease.toLowerCase()
+  }
+
   return {
     id: manifest.id,
     name: manifest.name.trim(),
     version: manifest.version,
     minCindyVersion: manifest.minCindyVersion.trim(),
     releaseNotes: manifest.releaseNotes.trim(),
+    githubRelease,
     prerelease: parsed.prerelease.length > 0
   }
 }
@@ -127,15 +141,43 @@ export function evaluateRelease({
   }
 }
 
-export function verifyPackageAsset(assetPath, expectedManifest) {
+function readEmbeddedManifest(assetPath) {
+  try {
+    execFileSync('unzip', ['-tq', assetPath], { stdio: 'pipe' })
+    return JSON.parse(execFileSync('unzip', ['-p', assetPath, 'ghost.json'], { encoding: 'utf8' }))
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+  const py = [
+    'import sys, zipfile',
+    'with zipfile.ZipFile(sys.argv[1], "r") as zf:',
+    '    bad = zf.testzip()',
+    '    if bad is not None:',
+    '        raise SystemExit(f"Corrupt zip entry: {bad}")',
+    '    sys.stdout.write(zf.read("ghost.json").decode("utf-8"))'
+  ].join('\n')
+  return JSON.parse(execFileSync('python3', ['-c', py, assetPath], { encoding: 'utf8' }))
+}
+
+export function verifyPackageAsset(assetPath, expectedManifest, { expectedRepo = null } = {}) {
   const info = validateManifest(expectedManifest)
   const stat = statSync(assetPath)
   if (!stat.isFile() || stat.size === 0) throw Error(`Invalid package file: ${assetPath}`)
-  execFileSync('unzip', ['-tq', assetPath], { stdio: 'pipe' })
-  const embedded = JSON.parse(execFileSync('unzip', ['-p', assetPath, 'ghost.json'], { encoding: 'utf8' }))
+  const embedded = readEmbeddedManifest(assetPath)
   if (embedded.id !== info.id || embedded.version !== info.version) {
     throw Error(
       `Package manifest mismatch: expected ${info.id}@${info.version}, got ${embedded.id}@${embedded.version}`
+    )
+  }
+  const embeddedInfo = validateManifest(embedded)
+  if (info.githubRelease && embeddedInfo.githubRelease !== info.githubRelease) {
+    throw Error(
+      `Package githubRelease mismatch: expected ${info.githubRelease}, got ${embeddedInfo.githubRelease}`
+    )
+  }
+  if (expectedRepo && embeddedInfo.githubRelease && embeddedInfo.githubRelease !== String(expectedRepo).toLowerCase()) {
+    throw Error(
+      `Package githubRelease repository mismatch: expected ${String(expectedRepo).toLowerCase()}, got ${embeddedInfo.githubRelease}`
     )
   }
   const sha256 = createHash('sha256').update(readFileSync(assetPath)).digest('hex')
@@ -151,7 +193,7 @@ export function buildReleaseNotes({ manifest, repo, tag, assetName, sha256, gene
     '',
     '### 安装与升级',
     '',
-    `下载 **${assetName}**，导入 Cindy 桌面版 ${info.minCindyVersion} 或以上版本并核对权限。安装本身不会开始扫描或改动仓库，也不会产生模型费用；需要在设置页配置目标仓库、本地工作目录与执行模型。`,
+    `下载 **${assetName}**，导入 Cindy 桌面版 ${info.minCindyVersion} 或以上版本并核对权限；已导入旧版本时可直接通过 Cindy 插件设置页的 GitHub Release 检查自动更新。安装本身不会开始扫描或改动仓库，也不会产生模型费用；需要在设置页配置目标仓库、本地工作目录与执行模型。`,
     '',
     `[使用说明](https://github.com/${repo}/blob/${tag}/README.md)`,
     '',
@@ -228,7 +270,7 @@ function runPrepare() {
   const tag = `v${info.version}`
   const assetName = `${info.id}-${info.version}.cindy`
   const assetPath = join(assetDir, assetName)
-  const { sha256, size } = verifyPackageAsset(assetPath, manifest)
+  const { sha256, size } = verifyPackageAsset(assetPath, manifest, { expectedRepo: repo })
 
   let generatedNotes = ''
   try {
