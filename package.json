@@ -1,0 +1,12 @@
+{
+  "name": "cindy-shuttle-plugin",
+  "private": true,
+  "description": "Shuttle: batch GitHub PR queue and reusable worktree runner for Cindy",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "package": "node scripts/package.mjs"
+  }
+}

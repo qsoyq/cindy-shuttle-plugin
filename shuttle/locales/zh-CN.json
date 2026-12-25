@@ -1,0 +1,19 @@
+{
+  "name": "织梭 Shuttle",
+  "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
+  "whenToUse": "查看批量 PR 跟进队列与槽位状态、执行只读 PR 批量扫描，或在对话中暂停、恢复、插队和排除特定 PR。",
+  "panel": {
+    "title": "织梭"
+  },
+  "tools": {
+    "shuttle_status": {
+      "description": "读取织梭的队列概览、各分桶 PR 数量、1–2 个工作树槽位占用与配置摘要。只读，不发起扫描或改动仓库。"
+    },
+    "shuttle_scan": {
+      "description": "立即运行一次零 Token 只读批量扫描与稳定指纹核对，刷新 PR 分桶队列。不创建修复任务，不改动 Git 工作树。"
+    },
+    "shuttle_control": {
+      "description": "在对话中直接控制单条 PR 的队列状态（暂停、恢复、置顶插队或加入排除列表），无需打开插件面板手动操作。"
+    }
+  }
+}

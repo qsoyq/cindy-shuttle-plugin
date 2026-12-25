@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>织梭 Shuttle Settings</title>
+  <link rel="stylesheet" href="/ui.css">
+</head>
+<body>
+  <div class="wrap">
+    <div class="section">
+      <h3 data-t="repoTitle"></h3>
+      <input type="text" id="repo" data-ph="repoPlaceholder">
+      <input type="text" id="author" data-ph="authorPlaceholder">
+      <div class="hint" data-t="repoHint"></div>
+    </div>
+    <div class="section">
+      <h3 data-t="slotTitle"></h3>
+      <input type="text" id="worktreeRoot" data-ph="worktreePlaceholder">
+      <div class="row">
+        <label class="row"><span data-t="slotCountLabel"></span><input type="number" id="slotCount" min="1" max="2" value="1"></label>
+        <label class="row"><span data-t="intervalLabel"></span><input type="number" id="intervalMinutes" min="5" max="1440" value="15"></label>
+      </div>
+      <div class="hint" data-t="slotHint"></div>
+    </div>
+    <div class="section">
+      <h3 data-t="policyTitle"></h3>
+      <input type="text" id="holdLabels" data-ph="holdLabelsPlaceholder">
+      <input type="text" id="excludedPrs" data-ph="excludedPlaceholder">
+    </div>
+    <div class="section">
+      <h3 data-t="modelTitle"></h3>
+      <div class="model" id="model"></div>
+      <div class="row">
+        <button id="pick" data-t="modelPick"></button>
+        <button id="clear" data-t="modelClear"></button>
+      </div>
+    </div>
+    <div class="section">
+      <h3 data-t="notifyTitle"></h3>
+      <textarea id="notify" maxlength="1000" data-ph="notifyPlaceholder"></textarea>
+    </div>
+    <div class="row">
+      <button id="save" class="primary" data-t="save"></button>
+      <span class="status" id="status"></span>
+    </div>
+  </div>
+  <script src="/ui.js"></script>
+  <script src="/settings.js"></script>
+</body>
+</html>

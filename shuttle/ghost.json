@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.174",
+  "id": "shuttle",
+  "name": "织梭 Shuttle",
+  "version": "0.1.0",
+  "githubRelease": "qsoyq/cindy-shuttle-plugin",
+  "author": "qsoyq",
+  "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
+  "whenToUse": "查看批量 PR 跟进队列与槽位状态、执行只读 PR 批量扫描，或在对话中暂停、恢复、插队和排除特定 PR。",
+  "icon": "icon.png",
+  "entry": "main.js",
+  "launch": "resident",
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "on-demand"
+  },
+  "agent": {
+    "hostTools": ["github"],
+    "tasks": true
+  },
+  "skill": {
+    "items": [
+      {
+        "dir": "skills/shuttle-fix",
+        "name": "shuttle-fix",
+        "description": "Execute a single focused GitHub PR fix round inside a reusable Shuttle worktree slot, verify changes cleanly, and return a structured receipt without managing schedules or polling."
+      }
+    ]
+  },
+  "settingsHtml": "settings.html",
+  "panel": {
+    "title": "织梭",
+    "html": "panel.html",
+    "position": "tab"
+  },
+  "notify": true,
+  "confirm": true,
+  "badge": true,
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "readme": {
+    "en": "README.md",
+    "zh-CN": "README.zh-CN.md"
+  },
+  "tools": [
+    {
+      "name": "shuttle_status",
+      "approval": "auto",
+      "description": "读取织梭的队列概览、各分桶 PR 数量、1–2 个工作树槽位占用与配置摘要。只读，不发起扫描或改动仓库。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "enum": ["all", "actionable", "waiting_ci", "waiting_human", "blocked", "ready", "excluded"],
+            "description": "可选：按分桶筛选展示的 PR 列表，默认 all。"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "shuttle_scan",
+      "approval": "auto",
+      "description": "立即运行一次零 Token 只读批量扫描与稳定指纹核对，刷新 PR 分桶队列。不创建修复任务，不改动 Git 工作树。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "可选：指定 owner/repo，默认使用设置中的目标仓库。"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "shuttle_control",
+      "description": "在对话中直接控制单条 PR 的队列状态（暂停、恢复、置顶插队或加入排除列表），无需打开插件面板手动操作。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["pause", "resume", "prioritize", "exclude", "include"],
+            "description": "要执行的队列控制动作。"
+          },
+          "pr": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "目标 PR 编号。"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 240,
+            "description": "可选：暂停、排除或插队原因，记录于队列状态中。"
+          }
+        },
+        "required": ["action", "pr"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "releaseNotes": "0.1.0：初始化织梭 Shuttle 插件骨架、最小权限声明、零 Token Node 工作进程接口（稳定指纹、PR 分桶、Worktree 热槽位切换计划）、随包执行技能与打包发布流水线。"
+}
