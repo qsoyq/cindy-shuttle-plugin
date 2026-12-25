@@ -8,31 +8,42 @@
 <body>
   <div class="wrap">
     <div class="card">
-      <div class="row" style="justify-content: space-between;">
-        <strong data-t="panelTitle"></strong>
-        <button id="scan" class="primary" data-t="scanNow"></button>
+      <div class="row-between">
+        <div>
+          <strong id="repo">—</strong>
+          <div class="hint" id="scanSummary">—</div>
+        </div>
+        <button id="scan" class="primary btn-sm" data-t="scanNow"></button>
       </div>
-      <div class="kv">
-        <span data-t="repoLabel"></span><span id="repo">—</span>
-        <span data-t="phaseLabel"></span><span id="phase">—</span>
-        <span data-t="modelLabel"></span><span id="model">—</span>
-        <span data-t="lastScanLabel"></span><span id="lastScan">—</span>
-        <span data-t="fingerprintLabel"></span><span id="fingerprint">—</span>
+      <div class="row">
+        <button id="panelPick" class="btn-sm" data-t="modelPick"></button>
+        <span class="hint" id="model">—</span>
       </div>
+      <div class="row">
+        <select id="panelEffort" class="inline-select"></select>
+        <select id="panelPermission" class="inline-select"></select>
+        <select id="panelSessionMode" class="inline-select"></select>
+      </div>
+      <div class="hint warn" id="panelMissingWarn" hidden></div>
     </div>
-    <div class="section">
-      <h3 data-t="bucketsTitle"></h3>
-      <div class="buckets" id="buckets"></div>
-    </div>
+
+    <div class="buckets" id="buckets"></div>
+
     <div class="section">
       <h3 data-t="slotsTitle"></h3>
       <div class="card" id="slots"></div>
     </div>
+
+    <div class="section" id="recentSection">
+      <h3 data-t="recentRunsTitle"></h3>
+      <div class="pr-list" id="recentRuns"></div>
+    </div>
+
     <div class="section">
       <h3 data-t="queueTitle"></h3>
       <div class="pr-list" id="queue"></div>
     </div>
-    <div class="hint" data-t="chatTip"></div>
+
     <div class="status" id="status"></div>
   </div>
   <script src="/ui.js"></script>
