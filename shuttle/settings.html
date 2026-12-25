@@ -7,43 +7,77 @@
 </head>
 <body>
   <div class="wrap">
-    <div class="section">
-      <h3 data-t="repoTitle"></h3>
-      <input type="text" id="repo" data-ph="repoPlaceholder">
-      <input type="text" id="author" data-ph="authorPlaceholder">
+    <div class="card">
+      <div class="row-between">
+        <strong data-t="modelTitle"></strong>
+        <div class="row">
+          <button id="pick" class="primary btn-sm" data-t="modelPick"></button>
+          <button id="clear" class="btn-sm" data-t="modelClear"></button>
+        </div>
+      </div>
+      <div class="model" id="model"></div>
+      <div class="grid2">
+        <label class="field"><span class="field-label" data-t="effortLabel"></span><select id="effort"></select></label>
+        <label class="field"><span class="field-label" data-t="permissionLabel"></span><select id="permissionMode"></select></label>
+        <label class="field"><span class="field-label" data-t="sessionModeLabel"></span><select id="sessionMode"></select></label>
+        <label class="field"><span class="field-label" data-t="slotCountLabel"></span><select id="slotCount">
+          <option value="1">1</option>
+          <option value="2">2</option>
+        </select></label>
+      </div>
+      <div class="row">
+        <label class="toggle"><input type="checkbox" id="autoDispatch"><span data-t="autoDispatchLabel"></span></label>
+        <label class="toggle"><input type="checkbox" id="allowPush"><span data-t="allowPushLabel"></span></label>
+      </div>
+      <div class="hint warn" id="missingWarn" hidden></div>
+    </div>
+
+    <div class="card">
+      <strong data-t="repoTitle"></strong>
+      <label class="field">
+        <span class="field-label" data-t="repoPathLabel"></span>
+        <div class="input-group">
+          <input type="text" id="repoPath" data-ph="repoPathPlaceholder">
+          <button id="detect" class="btn-sm" data-t="detectRepo"></button>
+        </div>
+      </label>
+      <div class="grid2">
+        <label class="field"><span class="field-label" data-t="repoFieldLabel"></span><input type="text" id="repo" data-ph="repoPlaceholder"></label>
+        <label class="field"><span class="field-label" data-t="authorFieldLabel"></span><input type="text" id="author" data-ph="authorPlaceholder"></label>
+      </div>
       <div class="hint" data-t="repoHint"></div>
     </div>
-    <div class="section">
-      <h3 data-t="slotTitle"></h3>
-      <input type="text" id="repoPath" data-ph="repoPathPlaceholder">
-      <input type="text" id="worktreeRoot" data-ph="worktreePlaceholder">
-      <input type="text" id="installCommand" data-ph="installCmdPlaceholder">
-      <div class="row">
-        <label class="row"><span data-t="slotCountLabel"></span><input type="number" id="slotCount" min="1" max="2" value="1"></label>
-        <label class="row"><span data-t="intervalLabel"></span><input type="number" id="intervalMinutes" min="5" max="1440" value="15"></label>
-        <label class="row"><span data-t="debounceLabel"></span><input type="number" id="debounceHours" min="0" max="168" step="0.5" value="12"></label>
+
+    <div class="card">
+      <div class="row-between">
+        <span class="field-label" data-t="policyPromptTitle"></span>
+        <div class="row">
+          <button type="button" id="policyFillDefault" class="btn-sm" data-t="policyFillDefault"></button>
+          <button type="button" id="policyClear" class="btn-sm" data-t="modelClear"></button>
+        </div>
       </div>
-      <div class="hint" data-t="slotHint"></div>
+      <textarea id="policyPrompt" maxlength="2000" data-ph="policyPromptPlaceholder"></textarea>
+      <div class="chip-row" id="policyPresets"></div>
     </div>
-    <div class="section">
-      <h3 data-t="policyTitle"></h3>
-      <input type="text" id="holdLabels" data-ph="holdLabelsPlaceholder">
-      <input type="text" id="excludedPrs" data-ph="excludedPlaceholder">
-      <label class="toggle"><input type="checkbox" id="autoDispatch"><span data-t="autoDispatchLabel"></span></label>
-      <label class="toggle"><input type="checkbox" id="allowPush"><span data-t="allowPushLabel"></span></label>
-    </div>
-    <div class="section">
-      <h3 data-t="modelTitle"></h3>
-      <div class="model" id="model"></div>
-      <div class="row">
-        <button id="pick" data-t="modelPick"></button>
-        <button id="clear" data-t="modelClear"></button>
+
+    <details class="advanced" id="advancedSection">
+      <summary data-t="advancedTitle"></summary>
+      <div class="adv-body">
+        <div class="grid2">
+          <label class="field"><span class="field-label" data-t="worktreeRootLabel"></span><input type="text" id="worktreeRoot" data-ph="worktreePlaceholder"></label>
+          <label class="field"><span class="field-label" data-t="installCmdLabel"></span><input type="text" id="installCommand" data-ph="installCmdPlaceholder"></label>
+          <label class="field"><span class="field-label" data-t="intervalLabel"></span><input type="number" id="intervalMinutes" min="5" max="1440" value="15"></label>
+          <label class="field"><span class="field-label" data-t="debounceLabel"></span><input type="number" id="debounceHours" min="0" max="168" step="0.5" value="12"></label>
+          <label class="field"><span class="field-label" data-t="holdLabelsLabel"></span><input type="text" id="holdLabels" data-ph="holdLabelsPlaceholder"></label>
+          <label class="field"><span class="field-label" data-t="holdPatternsLabel"></span><input type="text" id="holdPatterns" data-ph="holdPatternsPlaceholder"></label>
+          <label class="field"><span class="field-label" data-t="managedPrsLabel"></span><input type="text" id="managedPrs" data-ph="managedPlaceholder"></label>
+          <label class="field"><span class="field-label" data-t="excludedPrsLabel"></span><input type="text" id="excludedPrs" data-ph="excludedPlaceholder"></label>
+        </div>
+        <label class="field"><span class="field-label" data-t="notifyTitle"></span><textarea id="notify" maxlength="1000" data-ph="notifyPlaceholder"></textarea></label>
+        <label class="toggle"><input type="checkbox" id="autoAvoidExternalPrTriggers" checked><span data-t="autoAvoidLabel"></span></label>
       </div>
-    </div>
-    <div class="section">
-      <h3 data-t="notifyTitle"></h3>
-      <textarea id="notify" maxlength="1000" data-ph="notifyPlaceholder"></textarea>
-    </div>
+    </details>
+
     <div class="row">
       <button id="save" class="primary" data-t="save"></button>
       <span class="status" id="status"></span>

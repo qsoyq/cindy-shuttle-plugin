@@ -29,7 +29,7 @@
       }
     },
     "shuttle_control": {
-      "description": "Control a single PR in the queue directly from chat (pause, resume, prioritize, exclude, include, or manually release a slot) without opening the UI panel.",
+      "description": "Control a single PR in the queue directly from chat (pause, resume, prioritize, exclude, include, manage/unmanage allowlist, or manually release a slot) without opening the UI panel.",
       "parameters": {
         "/properties/action": {
           "description": "Queue control action to apply."
@@ -42,8 +42,30 @@
         }
       }
     },
+    "shuttle_configure": {
+      "description": "Update non-secret Shuttle runtime settings directly from chat (repository, author, local clone/slot paths, managedPrs allowlist, excludedPrs, holdLabels, permissionMode, autoDispatch/allowPush, or stop an active batch).",
+      "parameters": {
+        "/properties/repo": { "description": "Target repository in owner/repo format." },
+        "/properties/author": { "description": "GitHub PR author login filter." },
+        "/properties/repoPath": { "description": "Local git clone path (supports ~/...)." },
+        "/properties/worktreeRoot": { "description": "Dedicated reusable worktree slot root directory." },
+        "/properties/slotCount": { "description": "Number of reusable slots (1 or 2)." },
+        "/properties/managedPrs": { "description": "Allowlist PR numbers; empty array restores full-repo mode." },
+        "/properties/excludedPrs": { "description": "Excluded PR numbers." },
+        "/properties/autoAvoidExternalPrTriggers": { "description": "Automatically zero-token avoid PRs already followed by active local Cindy prTrigger schedules (default true)." },
+        "/properties/holdLabels": { "description": "Generic hold labels (zero-token skipped in both full-repo and allowlist modes; defaults to do-not-merge / wip / on-hold)." },
+        "/properties/holdPatterns": { "description": "Optional zero-token hold patterns matched case-insensitively against PR labels, check names, and recent comment bodies (empty by default)." },
+        "/properties/installCommand": { "description": "Optional dependency install command override." },
+        "/properties/permissionMode": { "description": "Permission mode for newly created fix tasks (capped by plugin task preferences)." },
+        "/properties/sessionMode": { "description": "Session visibility mode: unattended (hidden background tasks, auto-archived on finish, revealed on human blockers) or debug (visible in sidebar while running, auto-archived on clean finish)." },
+        "/properties/autoDispatch": { "description": "Whether background scans auto-dispatch fixes." },
+        "/properties/allowPush": { "description": "Default authorization for --force-with-lease pushes." },
+        "/properties/policyPrompt": { "description": "Optional repo-specific follow-up and gate instructions passed to the Agent/LLM so repository rules stay prompt-driven rather than hard-coded." },
+        "/properties/stopBatch": { "description": "When true, stop chaining further PRs in the current batch." }
+      }
+    },
     "shuttle_dispatch": {
-      "description": "Prepare a reusable worktree hot slot and dispatch a focused short fix round for the next (or specified) actionable PR; pass dryRun: true to preview the switch plan and prompt without modifying worktrees.",
+      "description": "Prepare a reusable worktree hot slot and dispatch a focused short fix round for the next (or specified) actionable PR; pass dryRun: true to preview, or batchCount (0 for unlimited until the actionable queue is drained, or any positive integer) to run a continuous batch.",
       "parameters": {
         "/properties/pr": {
           "description": "Optional specific PR number to fix; defaults to the highest-priority eligible actionable PR."
@@ -56,6 +78,9 @@
         },
         "/properties/force": {
           "description": "Optional: when true, bypass per-PR 12-hour fingerprint debounce."
+        },
+        "/properties/batchCount": {
+          "description": "Optional: number of PRs to process continuously (default 1; 0 means unlimited until all eligible actionable PRs are drained; any positive integer is allowed without an upper cap)."
         }
       }
     }

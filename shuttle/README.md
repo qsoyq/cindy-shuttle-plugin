@@ -1,17 +1,17 @@
 # Shuttle
 
-Built for contributors maintaining dozens of open GitHub pull requests at once. A zero-token Node worker handles batched GraphQL scanning, 12-hour stable fingerprinting and debounce, sibling PR file-collision detection, and 6-bucket queuing, dispatching focused short fix turns into 1–2 reusable worktree slots only when actionable technical work exists.
+Built for contributors maintaining dozens of open GitHub pull requests at once. A zero-token Node worker handles batched GraphQL scanning (100 contexts/threads with on-demand overflow pagination), stable fingerprinting and `allowPush`/outcome-aware debounce, sibling PR file-collision detection, and 6-bucket queuing, dispatching focused short fix turns into 1–2 reusable worktree slots only when actionable technical work exists.
 
-Designed for minimal UI interaction: configure once and inspect, scan, dispatch, or control the queue directly from chat.
+Designed for minimal UI interaction: configure once and inspect, configure, scan, batch-dispatch, or control the queue directly from chat.
 
 ## Getting started
 
-1. Open plugin settings once after installation:
+1. Open plugin settings once after installation (or call `shuttle_configure` in chat):
    - Set **Target repository** (`owner/repo`) and **PR author**.
-   - Set **Local git clone path**, **Worktree slot root**, **Slot count** (1–2), and **Debounce window** (default: 12h).
-   - Pick an **Execution model** and optionally enable **Auto-dispatch** or **--force-with-lease push**.
-2. Use chat tools anytime: `shuttle_status`, `shuttle_scan`, `shuttle_control`, and `shuttle_dispatch` (supports `dryRun: true`).
-3. Open the lightweight status panel whenever you want a quick bucket, slot, and fingerprint overview.
+   - Set **Local git clone path**, **Worktree slot root**, **Slot count** (1–2), and **Session mode** (`unattended` or `debug`).
+   - Pick an **Execution model** (direct model or smart routing group) and **Permission mode**, and optionally configure `holdLabels` (defaults to `do-not-merge`, `wip`, `on-hold`), `holdPatterns`, `policyPrompt`, **Auto-dispatch**, or **--force-with-lease push**.
+2. Use chat tools anytime: `shuttle_status`, `shuttle_scan`, `shuttle_configure`, `shuttle_control`, and `shuttle_dispatch` (supports `dryRun: true` and `batchCount: 0` for unlimited queue draining).
+3. Open the lightweight status panel whenever you want a quick bucket, slot, recent runs, and fingerprint overview.
 
 ## Updates via GitHub Releases
 

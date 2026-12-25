@@ -29,7 +29,7 @@
       }
     },
     "shuttle_control": {
-      "description": "在对话中直接控制单条 PR 的队列状态（暂停、恢复、置顶插队、加入/移出排除列表或手动释放槽位），无需打开插件面板手动操作。",
+      "description": "在对话中直接控制单条 PR 的队列状态（暂停、恢复、置顶插队、加入/移出排除列表、加入/移出白名单 managedPrs 或手动释放槽位），无需打开插件面板手动操作。",
       "parameters": {
         "/properties/action": {
           "description": "要执行的队列控制动作。"
@@ -38,12 +38,34 @@
           "description": "目标 PR 编号。"
         },
         "/properties/reason": {
-          "description": "可选：暂停、排除、插队或释放槽位原因，记录于队列状态中。"
+          "description": "可选：暂停、排除、白名单、插队或释放槽位原因，记录于队列状态中。"
         }
       }
     },
+    "shuttle_configure": {
+      "description": "在对话中更新织梭的非敏感运行配置（目标仓库/作者、本地仓库与独立工作树槽位路径、白名单 managedPrs、排除列表 excludedPrs、等待标签、权限模式、推送/自动派发开关或停止当前批处理），无需手动逐项填设置页。",
+      "parameters": {
+        "/properties/repo": { "description": "目标仓库 owner/repo。" },
+        "/properties/author": { "description": "筛选 PR 作者登录名。" },
+        "/properties/repoPath": { "description": "本地主仓库克隆路径（支持 ~/...）。" },
+        "/properties/worktreeRoot": { "description": "独立可复用槽位根目录（建议避开 .cindy-worktrees/）。" },
+        "/properties/slotCount": { "description": "槽位数（1 或 2）。" },
+        "/properties/managedPrs": { "description": "白名单 PR 编号数组；留空恢复全仓模式。" },
+        "/properties/excludedPrs": { "description": "排除 PR 编号数组。" },
+        "/properties/autoAvoidExternalPrTriggers": { "description": "是否自动零 Token 避让已被本机 Cindy 活跃 prTrigger 单独跟进的 PR（默认 true）。" },
+        "/properties/holdLabels": { "description": "通用等待/暂停标签列表（全仓与白名单均零 Token 直接跳过；默认仅含 do-not-merge / wip / on-hold）。" },
+        "/properties/holdPatterns": { "description": "可选：扫描期零 Token 门禁关键字列表（默认空）；匹配到 PR 标签、Check 名称或最近评论正文时自动归入等待人工。" },
+        "/properties/installCommand": { "description": "可选覆盖依赖安装命令。" },
+        "/properties/permissionMode": { "description": "新建修复任务的权限档位（受插件任务偏好上限约束）。" },
+        "/properties/sessionMode": { "description": "会话管理模式：unattended（无人值守：后台隐藏运行、完结自动归档、异常自动浮出）或 debug（调试/有人值守：侧边栏可见运行、正常完结自动归档）。" },
+        "/properties/autoDispatch": { "description": "扫描发现待修 PR 且槽位空闲时是否自动派发。" },
+        "/properties/allowPush": { "description": "是否默认授权 --force-with-lease 推送。" },
+        "/properties/policyPrompt": { "description": "可选：仓库自定义跟进与门禁提示词（具体标签/评论语义、测试偏好等交给 Agent/LLM 灵活判断，保持插件本身通用无仓库特化）。" },
+        "/properties/stopBatch": { "description": "为 true 时停止当前连续批处理续派（当前运行中的单条任务不受中断）。" }
+      }
+    },
     "shuttle_dispatch": {
-      "description": "为下一条（或指定的）待修 PR 准备一个可复用工作树热槽位并派发短轮次聚焦修复任务；传 dryRun: true 可仅预演槽位切换计划与修复提示词而不改动工作树。",
+      "description": "为下一条（或指定的）待修 PR 准备一个可复用工作树热槽位并派发短轮次聚焦修复任务；传 dryRun: true 仅预演不改动工作树；传 batchCount（0 表示不限数量直至清空全部待修队列，或任意正整数）可开启连续批处理，每条完成后自动回收槽位并续派下一条。",
       "parameters": {
         "/properties/pr": {
           "description": "可选：指定要修复的 PR 编号；省略时按优先级选择下一条未防抖的待修 PR。"
@@ -56,6 +78,9 @@
         },
         "/properties/force": {
           "description": "可选：为 true 时忽略该 PR 的 12 小时同指纹防抖限制。"
+        },
+        "/properties/batchCount": {
+          "description": "可选：连续处理的 PR 数量（默认 1；传 0 表示不限数量直到清空全部待修 PR；传任意正整数按指定数量处理，不再限制上限）。"
         }
       }
     }

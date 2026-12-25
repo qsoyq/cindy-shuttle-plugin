@@ -7,9 +7,18 @@
 
 const readline = require('node:readline')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawn } = require('node:child_process')
+
+function expandHome(p) {
+  const s = String(p || '').trim()
+  if (!s) return ''
+  if (s === '~') return os.homedir()
+  if (s.startsWith('~/') || s.startsWith('~\\')) return path.join(os.homedir(), s.slice(2))
+  return s
+}
 
 const DEFAULT_CLEAN_PATHS = [
   'packages/*/dist',
@@ -26,6 +35,7 @@ const LOCKFILE_NAMES = [
 ]
 
 const DEFAULT_DEBOUNCE_HOURS = 12
+const DEFAULT_HOLD_LABELS = ['do-not-merge', 'wip', 'on-hold']
 const FAILED_CONCLUSIONS = new Set([
   'FAILURE',
   'TIMED_OUT',
@@ -63,6 +73,7 @@ query ShuttleBatchPrScan($searchQuery: String!, $pageSize: Int!, $cursor: String
       ... on PullRequest {
         number
         title
+        body
         url
         state
         isDraft
@@ -81,14 +92,30 @@ query ShuttleBatchPrScan($searchQuery: String!, $pageSize: Int!, $cursor: String
         labels(first: 15) {
           nodes { name }
         }
-        comments { totalCount }
-        reviews { totalCount }
-        reviewThreads(first: 30) {
+        comments(last: 5) {
           totalCount
+          nodes {
+            body
+            updatedAt
+          }
+        }
+        reviews { totalCount }
+        reviewThreads(first: 100) {
+          totalCount
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
           nodes {
             isResolved
             isOutdated
             path
+            comments(last: 1) {
+              totalCount
+              nodes {
+                updatedAt
+              }
+            }
           }
         }
         files(first: 30) {
@@ -100,7 +127,11 @@ query ShuttleBatchPrScan($searchQuery: String!, $pageSize: Int!, $cursor: String
               oid
               statusCheckRollup {
                 state
-                contexts(first: 50) {
+                contexts(first: 100) {
+                  pageInfo {
+                    hasNextPage
+                    endCursor
+                  }
                   nodes {
                     __typename
                     ... on CheckRun {
@@ -115,6 +146,67 @@ query ShuttleBatchPrScan($searchQuery: String!, $pageSize: Int!, $cursor: String
                   }
                 }
               }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`
+
+const PR_OVERFLOW_CHECKS_QUERY = `
+query ShuttlePrOverflowChecks($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100, after: $cursor) {
+                pageInfo {
+                  hasNextPage
+                  endCursor
+                }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`
+
+const PR_OVERFLOW_THREADS_QUERY = `
+query ShuttlePrOverflowThreads($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          isResolved
+          isOutdated
+          path
+          comments(last: 1) {
+            totalCount
+            nodes {
+              updatedAt
             }
           }
         }
@@ -148,9 +240,18 @@ function normalizeGraphqlPr(node) {
   const threadNodes = Array.isArray(node.reviewThreads?.nodes) ? node.reviewThreads.nodes : []
   let unresolvedThreads = 0
   let outdatedUnresolvedThreads = 0
+  let unresolvedThreadCommentCount = 0
+  let latestUnresolvedThreadUpdatedAt = ''
   const unresolvedPaths = new Set()
   for (const t of threadNodes) {
     if (!t || t.isResolved) continue
+    const tc = Number(t.comments?.totalCount ?? (Array.isArray(t.comments?.nodes) ? t.comments.nodes.length : 0))
+    if (Number.isFinite(tc) && tc > 0) unresolvedThreadCommentCount += tc
+    const threadCommentNodes = Array.isArray(t.comments?.nodes) ? t.comments.nodes : []
+    for (const c of threadCommentNodes) {
+      const ts = typeof c?.updatedAt === 'string' ? c.updatedAt.trim() : ''
+      if (ts && ts > latestUnresolvedThreadUpdatedAt) latestUnresolvedThreadUpdatedAt = ts
+    }
     if (t.isOutdated) {
       outdatedUnresolvedThreads++
     } else {
@@ -158,9 +259,15 @@ function normalizeGraphqlPr(node) {
       if (t.path) unresolvedPaths.add(String(t.path))
     }
   }
-  // Allow pre-normalized objects to keep explicit unresolvedThreads count.
+  // Allow pre-normalized objects to keep explicit unresolvedThreads / inline-reply fields.
   if (threadNodes.length === 0 && typeof node.unresolvedThreads === 'number') {
     unresolvedThreads = node.unresolvedThreads
+  }
+  if (threadNodes.length === 0 && typeof node.unresolvedThreadCommentCount === 'number') {
+    unresolvedThreadCommentCount = node.unresolvedThreadCommentCount
+  }
+  if (!latestUnresolvedThreadUpdatedAt && typeof node.latestUnresolvedThreadUpdatedAt === 'string') {
+    latestUnresolvedThreadUpdatedAt = node.latestUnresolvedThreadUpdatedAt.trim()
   }
 
   const lastCommit = Array.isArray(node.commits?.nodes) ? node.commits.nodes[0]?.commit : null
@@ -178,6 +285,27 @@ function normalizeGraphqlPr(node) {
     : Array.isArray(node.files)
       ? node.files.map(f => String(f || '').trim()).filter(Boolean).sort()
       : []
+
+  const commentNodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : []
+  const recentCommentBodies = commentNodes.length > 0
+    ? commentNodes.map(c => String(c?.body || '').slice(0, 2000)).filter(Boolean)
+    : Array.isArray(node.recentCommentBodies)
+      ? node.recentCommentBodies.map(b => String(b || '').slice(0, 2000)).filter(Boolean)
+      : []
+  let latestCommentUpdatedAt = ''
+  for (const c of commentNodes) {
+    const ts = typeof c?.updatedAt === 'string' ? c.updatedAt.trim() : ''
+    if (ts && ts > latestCommentUpdatedAt) latestCommentUpdatedAt = ts
+  }
+  if (!latestCommentUpdatedAt && typeof node.latestCommentUpdatedAt === 'string') {
+    latestCommentUpdatedAt = node.latestCommentUpdatedAt.trim()
+  }
+
+  const bodyDigest = typeof node.bodyDigest === 'string' && node.bodyDigest
+    ? node.bodyDigest
+    : (typeof node.body === 'string' && node.body.length > 0
+        ? createHash('sha256').update(node.body).digest('hex').slice(0, 12)
+        : '')
 
   return {
     number: Number(node.number),
@@ -199,10 +327,15 @@ function normalizeGraphqlPr(node) {
     reviewDecision: String(node.reviewDecision || '').toUpperCase(),
     labels,
     commentCount: Number(node.comments?.totalCount ?? node.commentCount ?? 0),
+    recentCommentBodies,
+    latestCommentUpdatedAt,
+    bodyDigest,
     reviewCount: Number(node.reviews?.totalCount ?? node.reviewCount ?? 0),
     unresolvedThreads,
     outdatedUnresolvedThreads,
     totalUnresolvedThreads: unresolvedThreads + outdatedUnresolvedThreads,
+    unresolvedThreadCommentCount,
+    latestUnresolvedThreadUpdatedAt,
     unresolvedPaths: [...unresolvedPaths].sort(),
     files,
     rollupState,
@@ -224,13 +357,19 @@ function stablePrProjection(pr) {
     baseRefName: String(pr?.baseRefName || ''),
     headRefOid: String(pr?.headRefOid || ''),
     reviewDecision: String(pr?.reviewDecision || ''),
-    mergeable: mergeable === 'UNKNOWN' ? 'STABLE_IGNORED' : mergeable,
+    // Ignore transient MERGEABLE <-> UNKNOWN recalculation jitter when base branch moves;
+    // only a real CONFLICTING transition changes the stable fingerprint.
+    isConflicting: mergeable === 'CONFLICTING',
     labels: (Array.isArray(pr?.labels) ? pr.labels : [])
       .map(l => String(typeof l === 'string' ? l : l?.name || '').trim().toLowerCase())
       .filter(Boolean)
       .sort(),
     unresolvedThreads: Number(pr?.unresolvedThreads || 0),
+    unresolvedThreadCommentCount: Number(pr?.unresolvedThreadCommentCount || 0),
+    latestUnresolvedThreadUpdatedAt: String(pr?.latestUnresolvedThreadUpdatedAt || ''),
     commentCount: Number(pr?.commentCount || 0),
+    latestCommentUpdatedAt: String(pr?.latestCommentUpdatedAt || ''),
+    bodyDigest: String(pr?.bodyDigest || ''),
     reviewCount: Number(pr?.reviewCount || 0),
     rollupState: String(pr?.rollupState || '').toUpperCase(),
     checks
@@ -334,21 +473,136 @@ function detectFileCollisions(prs) {
   return { collisions, byPr }
 }
 
+function defaultCindyDataDirs() {
+  const dirs = []
+  if (process.env.CINDY_DATA_DIR) dirs.push(expandHome(process.env.CINDY_DATA_DIR))
+  const home = os.homedir()
+  if (process.platform === 'darwin') {
+    dirs.push(path.join(home, 'Library', 'Application Support', 'Cindy'))
+  } else if (process.platform === 'win32') {
+    if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'Cindy'))
+    if (process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'Cindy'))
+  } else {
+    if (process.env.XDG_CONFIG_HOME) dirs.push(path.join(process.env.XDG_CONFIG_HOME, 'Cindy'))
+    dirs.push(path.join(home, '.config', 'Cindy'))
+  }
+  return [...new Set(dirs.filter(Boolean))]
+}
+
+function parseGitHubPrUrl(url) {
+  const m = /^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]|$)/i.exec(String(url || '').trim())
+  if (!m) return null
+  return { repo: `${m[1]}/${m[2]}`.toLowerCase(), pr: Number(m[3]) }
+}
+
+// Zero-token discovery of PRs already actively followed by Cindy's native prTrigger schedules
+// (e.g. cindy-github PR cards), so Shuttle automatically avoids conflicting with them.
+function discoverActivePrTriggers({ repo, dataDirs = null } = {}) {
+  const targetRepo = String(repo || '').trim().toLowerCase()
+  if (!targetRepo) return []
+  let DatabaseSync
+  try {
+    ({ DatabaseSync } = require('node:sqlite'))
+  } catch {
+    return []
+  }
+  if (typeof DatabaseSync !== 'function') return []
+
+  const dirs = Array.isArray(dataDirs) && dataDirs.length > 0 ? dataDirs : defaultCindyDataDirs()
+  const found = new Set()
+  for (const dir of dirs) {
+    let entries
+    try {
+      entries = fs.readdirSync(dir)
+    } catch {
+      continue
+    }
+    for (const name of entries) {
+      if (!/^cindy-.*\.db$/i.test(name)) continue
+      const dbPath = path.join(dir, name)
+      let db
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true })
+        const rows = db.prepare(
+          "SELECT pr_trigger FROM schedules WHERE status = 'active' AND pr_trigger IS NOT NULL AND pr_trigger != ''"
+        ).all()
+        for (const row of rows) {
+          try {
+            const trig = JSON.parse(String(row.pr_trigger || ''))
+            const parsed = parseGitHubPrUrl(trig?.url)
+            if (parsed && parsed.repo === targetRepo && Number.isInteger(parsed.pr) && parsed.pr >= 1) {
+              found.add(parsed.pr)
+            }
+          } catch {}
+        }
+      } catch {
+        // Ignore locked/foreign/corrupt DB files and degrade cleanly.
+      } finally {
+        try { if (db) db.close() } catch {}
+      }
+    }
+  }
+  return [...found].sort((a, b) => a - b)
+}
+
+function matchHoldPattern(pr, patterns) {
+  const cleanPatterns = (Array.isArray(patterns) ? patterns : [])
+    .map(p => String(p || '').trim())
+    .filter(Boolean)
+  if (cleanPatterns.length === 0) return null
+
+  const labels = (Array.isArray(pr?.labels) ? pr.labels : [])
+    .map(l => String(typeof l === 'string' ? l : l?.name || '').toLowerCase())
+    .filter(Boolean)
+  const checkNames = normalizeCheckConclusions(pr?.checks)
+    .map(c => String(c.name || '').toLowerCase())
+    .filter(Boolean)
+  const comments = (Array.isArray(pr?.recentCommentBodies) ? pr.recentCommentBodies : [])
+    .map(b => String(b || '').toLowerCase())
+    .filter(Boolean)
+
+  for (const rawPattern of cleanPatterns) {
+    const needle = rawPattern.toLowerCase()
+    if (labels.some(l => l.includes(needle))) return { source: 'label', pattern: rawPattern }
+    if (checkNames.some(n => n.includes(needle))) return { source: 'check', pattern: rawPattern }
+    if (comments.some(b => b.includes(needle))) return { source: 'comment', pattern: rawPattern }
+  }
+  return null
+}
+
 function classifyPrBucket(pr, policy = {}) {
   const num = Number(pr?.number || 0)
   const excluded = new Set((policy.excludedPrs || []).map(Number))
   if (excluded.has(num)) return { bucket: 'excluded', reason: 'excluded-by-policy', actionKinds: [] }
+
+  const externalActive = new Set((policy.externalActivePrs || []).map(Number))
+  if (externalActive.has(num)) return { bucket: 'excluded', reason: 'external-pr-trigger', actionKinds: [] }
+
+  const managed = Array.isArray(policy.managedPrs)
+    ? policy.managedPrs.map(Number).filter(n => Number.isFinite(n) && n >= 1)
+    : []
+  if (managed.length > 0 && !managed.includes(num)) {
+    return { bucket: 'excluded', reason: 'not-in-managed-prs', actionKinds: [] }
+  }
 
   const paused = policy.pausedPrs && policy.pausedPrs[String(num)]
   if (paused) return { bucket: 'blocked', reason: paused.reason || 'paused', actionKinds: [] }
 
   if (pr?.isDraft) return { bucket: 'waiting_human', reason: 'draft', actionKinds: [] }
 
-  const holdLabels = new Set((policy.holdLabels || ['awaiting-discussion']).map(s => String(s).toLowerCase()))
-  const labels = (Array.isArray(pr?.labels) ? pr.labels : [])
-    .map(l => String(typeof l === 'string' ? l : l?.name || '').toLowerCase())
-  const matchedHold = labels.find(l => holdLabels.has(l))
-  if (matchedHold) return { bucket: 'waiting_human', reason: `label:${matchedHold}`, actionKinds: [] }
+  const rawHoldLabels = Array.isArray(policy.holdLabels) ? policy.holdLabels : DEFAULT_HOLD_LABELS
+  const holdLabels = new Set(rawHoldLabels.map(s => String(s).toLowerCase()).filter(Boolean))
+  if (holdLabels.size > 0) {
+    const labels = (Array.isArray(pr?.labels) ? pr.labels : [])
+      .map(l => String(typeof l === 'string' ? l : l?.name || '').toLowerCase())
+    const matchedHold = labels.find(l => holdLabels.has(l))
+    if (matchedHold) return { bucket: 'waiting_human', reason: `label:${matchedHold}`, actionKinds: [] }
+  }
+
+  const patternHit = matchHoldPattern(pr, policy.holdPatterns)
+  if (patternHit) {
+    return { bucket: 'waiting_human', reason: `hold:${patternHit.source}:${patternHit.pattern}`, actionKinds: [] }
+  }
 
   const checks = normalizeCheckConclusions(pr?.checks)
   const failedChecks = checks.filter(c => FAILED_CONCLUSIONS.has(c.conclusion))
@@ -440,6 +694,71 @@ function buildSearchQuery({ repo, author }) {
   return parts.join(' ')
 }
 
+function hydratePrOverflow(node, repoSlug, graphqlRunner) {
+  if (!node || typeof node !== 'object' || !node.number || typeof graphqlRunner !== 'function') return node
+  const parts = String(repoSlug || '').trim().split('/')
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return node
+  const [owner, name] = parts
+  const number = Number(node.number)
+  let hydrated = node
+
+  const commitNode = Array.isArray(node.commits?.nodes) ? node.commits.nodes[0] : null
+  const rollup = commitNode?.commit?.statusCheckRollup
+  if (rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor) {
+    const mergedChecks = Array.isArray(rollup.contexts.nodes) ? [...rollup.contexts.nodes] : []
+    let cursor = rollup.contexts.pageInfo.endCursor
+    for (let page = 0; page < 3 && cursor; page++) {
+      try {
+        const res = graphqlRunner(PR_OVERFLOW_CHECKS_QUERY, { owner, name, number, cursor })
+        const nextCtx = res?.data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts
+        if (!nextCtx || !Array.isArray(nextCtx.nodes) || nextCtx.nodes.length === 0) break
+        mergedChecks.push(...nextCtx.nodes)
+        cursor = nextCtx.pageInfo?.hasNextPage ? nextCtx.pageInfo.endCursor : null
+      } catch {
+        break
+      }
+    }
+    hydrated = {
+      ...hydrated,
+      commits: {
+        nodes: [{
+          ...commitNode,
+          commit: {
+            ...commitNode.commit,
+            statusCheckRollup: {
+              ...rollup,
+              contexts: { ...rollup.contexts, nodes: mergedChecks }
+            }
+          }
+        }]
+      }
+    }
+  }
+
+  const threads = hydrated.reviewThreads
+  if (threads?.pageInfo?.hasNextPage && threads.pageInfo.endCursor) {
+    const mergedThreads = Array.isArray(threads.nodes) ? [...threads.nodes] : []
+    let cursor = threads.pageInfo.endCursor
+    for (let page = 0; page < 3 && cursor; page++) {
+      try {
+        const res = graphqlRunner(PR_OVERFLOW_THREADS_QUERY, { owner, name, number, cursor })
+        const nextThreads = res?.data?.repository?.pullRequest?.reviewThreads
+        if (!nextThreads || !Array.isArray(nextThreads.nodes) || nextThreads.nodes.length === 0) break
+        mergedThreads.push(...nextThreads.nodes)
+        cursor = nextThreads.pageInfo?.hasNextPage ? nextThreads.pageInfo.endCursor : null
+      } catch {
+        break
+      }
+    }
+    hydrated = {
+      ...hydrated,
+      reviewThreads: { ...threads, nodes: mergedThreads }
+    }
+  }
+
+  return hydrated
+}
+
 function scanRepository({
   repo,
   author = '',
@@ -447,7 +766,8 @@ function scanRepository({
   policy = {},
   debounce = {},
   now = Date.now(),
-  graphqlRunner = runGhGraphql
+  graphqlRunner = runGhGraphql,
+  activePrTriggersProvider = discoverActivePrTriggers
 } = {}) {
   const searchQuery = buildSearchQuery({ repo, author })
   const limit = Math.min(200, Math.max(1, Math.floor(Number(maxPrs) || 100)))
@@ -480,7 +800,8 @@ function scanRepository({
     totalOpenPrs = Number(search.issueCount ?? rawNodes.length)
     const nodes = Array.isArray(search.nodes) ? search.nodes : []
     for (const node of nodes) {
-      const normalized = normalizeGraphqlPr(node)
+      const hydrated = hydratePrOverflow(node, repo, graphqlRunner)
+      const normalized = normalizeGraphqlPr(hydrated)
       if (normalized) rawNodes.push(normalized)
     }
     hasNextPage = Boolean(search.pageInfo?.hasNextPage)
@@ -499,9 +820,25 @@ function scanRepository({
   })
   const collisionInfo = detectFileCollisions(rawNodes)
 
+  const autoAvoid = policy.autoAvoidExternalPrTriggers !== false
+  let discoveredExternal = []
+  if (autoAvoid && typeof activePrTriggersProvider === 'function') {
+    try {
+      const resPrs = activePrTriggersProvider({ repo })
+      if (Array.isArray(resPrs)) {
+        discoveredExternal = [...new Set(resPrs.map(Number).filter(n => Number.isInteger(n) && n >= 1))].sort((a, b) => a - b)
+      }
+    } catch {}
+  }
+  const mergedExternal = [...new Set([
+    ...((Array.isArray(policy.externalActivePrs) ? policy.externalActivePrs : []).map(Number).filter(n => Number.isInteger(n) && n >= 1)),
+    ...discoveredExternal
+  ])].sort((a, b) => a - b)
+  const effectivePolicy = { ...policy, externalActivePrs: mergedExternal }
+
   const counts = { actionable: 0, waiting_ci: 0, waiting_human: 0, blocked: 0, ready: 0, excluded: 0 }
   const classified = rawNodes.map(pr => {
-    const cls = classifyPrBucket(pr, policy)
+    const cls = classifyPrBucket(pr, effectivePolicy)
     if (Object.prototype.hasOwnProperty.call(counts, cls.bucket)) counts[cls.bucket]++
     const failedChecks = pr.checks.filter(c => FAILED_CONCLUSIONS.has(c.conclusion)).map(c => c.name)
     const pendingChecks = pr.checks.filter(c => c.status && c.status !== 'COMPLETED' && !c.conclusion).map(c => c.name)
@@ -551,6 +888,7 @@ function scanRepository({
     fingerprint: fp.fingerprint,
     debounce: debounceResult,
     counts,
+    autoExcludedPrs: mergedExternal,
     collisions: collisionInfo.collisions.slice(0, 40),
     items
   }
@@ -719,6 +1057,57 @@ function gitCommitExists(cwd, rev) {
   }
 }
 
+function parseGithubRepoSlug(remoteUrl) {
+  const raw = String(remoteUrl || '').trim()
+  if (!raw) return null
+  const ssh = /^(?:ssh:\/\/)?git@github\.com[:/]([a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}?)(?:\.git)?\/?$/i.exec(raw)
+  if (ssh) return ssh[1].toLowerCase()
+  const https = /^https?:\/\/(?:[^@/\s]+@)?github\.com\/([a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}?)(?:\.git)?\/?$/i.exec(raw)
+  if (https) return https[1].toLowerCase()
+  return null
+}
+
+function listGitRemotes(cwd) {
+  let out = ''
+  try {
+    out = runGit(cwd, ['remote', '-v'])
+  } catch {
+    return []
+  }
+  const map = new Map()
+  for (const line of out.split(/\r?\n/)) {
+    const m = /^(\S+)\s+(\S+)\s+\((fetch|push)\)\s*$/.exec(line.trim())
+    if (!m) continue
+    const [, name, url, kind] = m
+    const rec = map.get(name) || { name, fetchUrl: '', pushUrl: '', fetchSlug: null, pushSlug: null }
+    if (kind === 'fetch') {
+      rec.fetchUrl = url
+      rec.fetchSlug = parseGithubRepoSlug(url)
+    } else {
+      rec.pushUrl = url
+      rec.pushSlug = parseGithubRepoSlug(url)
+    }
+    map.set(name, rec)
+  }
+  return [...map.values()]
+}
+
+function resolveRemoteForRepo(cwd, repoSlug, fallback = 'origin') {
+  const target = String(repoSlug || '').trim().toLowerCase()
+  if (target && cwd) {
+    const remotes = listGitRemotes(cwd)
+    const exact = remotes.find(r => r.fetchSlug === target || r.pushSlug === target)
+    if (exact) return exact.name
+  }
+  return fallback
+}
+
+function emitProgress(msg) {
+  try {
+    process.stderr.write(`[shuttle] ${String(msg || '')}\n`)
+  } catch {}
+}
+
 function parseSlotNumberFromBranch(branch) {
   const m = /^shuttle\/pr-(\d+)$/.exec(String(branch || '').trim())
   return m ? Number(m[1]) : null
@@ -769,7 +1158,7 @@ function resolveSlotPath(worktreeRoot, slotId) {
   if (!/^slot-[12]$/.test(cleanId)) {
     throw new Error(`Invalid slotId (must be slot-1 or slot-2): ${cleanId}`)
   }
-  const root = String(worktreeRoot || '').trim()
+  const root = expandHome(worktreeRoot)
   if (!root || !path.isAbsolute(root)) {
     throw new Error('worktreeRoot must be an absolute directory path')
   }
@@ -780,18 +1169,72 @@ function resolveSlotPath(worktreeRoot, slotId) {
   return { slotId: cleanId, root: resolvedRoot, slotPath: path.join(resolvedRoot, cleanId) }
 }
 
-function prepareSlot({
+function runInstallCommandAsync(cmd, cmdArgs, cwd, label, timeoutMs = 360000, heartbeatMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now()
+    const child = spawn(cmd, cmdArgs, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env
+    })
+    let stderrTail = ''
+    let stdoutTail = ''
+    let settled = false
+    const finish = (err) => {
+      if (settled) return
+      settled = true
+      clearInterval(heartbeat)
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve()
+    }
+    const appendTail = (prev, chunk) => (prev + String(chunk || '')).slice(-2000)
+    if (child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        stdoutTail = appendTail(stdoutTail, chunk)
+      })
+    }
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        stderrTail = appendTail(stderrTail, chunk)
+      })
+    }
+    const heartbeat = setInterval(() => {
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000)
+      emitProgress(`${label} still running (${elapsedSec}s)`)
+    }, Math.max(50, Number(heartbeatMs) || 15000))
+    if (typeof heartbeat.unref === 'function') heartbeat.unref()
+
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM') } catch {}
+      setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 3000).unref?.()
+      finish(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`))
+    }, Math.max(1000, Number(timeoutMs) || 360000))
+    if (typeof timer.unref === 'function') timer.unref()
+
+    child.on('error', (err) => finish(err))
+    child.on('close', (code, signal) => {
+      if (code === 0) return finish(null)
+      const detail = (stderrTail || stdoutTail).trim().split(/\r?\n/).slice(-4).join(' | ')
+      finish(new Error(`${label} exited with ${signal ? `signal ${signal}` : `code ${code}`}${detail ? `: ${detail}` : ''}`))
+    })
+  })
+}
+
+function prepareSlotWorktree({
   repoPath,
   worktreeRoot,
   slotId = 'slot-1',
   previousPr = null,
   targetPr,
   targetSha,
+  repo = null,
+  headRepository = null,
   cleanPaths = DEFAULT_CLEAN_PATHS,
   installCommand = null,
   skipInstall = false,
   fetchRemote = true,
-  remote = 'origin'
+  remote = null
 } = {}) {
   const num = Number(targetPr)
   if (!Number.isInteger(num) || num < 1) throw new Error('targetPr must be a positive integer')
@@ -800,15 +1243,20 @@ function prepareSlot({
   }
 
   const { slotId: cleanSlotId, root, slotPath } = resolveSlotPath(worktreeRoot, slotId)
-  const baseRepo = String(repoPath || '').trim()
+  const baseRepo = expandHome(repoPath)
   const before = inspectSlot(slotPath)
   const gitBase = before.isGitWorktree ? slotPath : baseRepo
   if (!gitBase || !fs.existsSync(gitBase)) {
     throw new Error('repoPath must point to an existing local git repository when initializing a slot')
   }
 
+  const resolvedFetchRemote = (typeof remote === 'string' && remote.trim())
+    ? remote.trim()
+    : resolveRemoteForRepo(gitBase, repo, 'origin')
+
   if (fetchRemote && !gitCommitExists(gitBase, targetSha)) {
-    runGit(gitBase, ['fetch', '--no-tags', remote, `pull/${num}/head:refs/remotes/${remote}/shuttle-pr-${num}`], { timeout: 120000 })
+    emitProgress(`fetching PR #${num} from ${resolvedFetchRemote}`)
+    runGit(gitBase, ['fetch', '--no-tags', resolvedFetchRemote, `pull/${num}/head:refs/remotes/${resolvedFetchRemote}/shuttle-pr-${num}`], { timeout: 120000 })
   }
   if (!gitCommitExists(gitBase, targetSha)) {
     throw new Error(`Target commit ${targetSha} not found in local repository after fetch`)
@@ -823,6 +1271,7 @@ function prepareSlot({
     if (fs.existsSync(slotPath)) {
       throw new Error(`Slot path exists but is not a git worktree: ${slotPath}`)
     }
+    emitProgress(`creating worktree ${cleanSlotId} for PR #${num}`)
     runGit(baseRepo, ['worktree', 'add', '--detach', slotPath, targetSha], { timeout: 120000 })
   } else {
     if (effectivePrevPr && hasUnpushed) {
@@ -852,32 +1301,74 @@ function prepareSlot({
     installCommand: effectiveInstallCmd || 'pnpm install --frozen-lockfile --prefer-offline'
   })
 
+  const resolvedPushRemote = headRepository
+    ? resolveRemoteForRepo(slotPath, headRepository, null)
+    : resolvedFetchRemote
+
+  return {
+    cleanSlotId,
+    slotPath,
+    branch,
+    headSha,
+    resolvedFetchRemote,
+    resolvedPushRemote,
+    previousHeldRef,
+    before,
+    lockfileHashAfter,
+    effectiveInstallCmd,
+    skipInstall,
+    removedArtifacts,
+    plan
+  }
+}
+
+function buildPrepareResult(ctx, installed) {
+  return {
+    ok: true,
+    slotId: ctx.cleanSlotId,
+    slotPath: ctx.slotPath,
+    branch: ctx.branch,
+    headSha: ctx.headSha,
+    fetchRemote: ctx.resolvedFetchRemote,
+    pushRemote: ctx.resolvedPushRemote,
+    previousHeldRef: ctx.previousHeldRef,
+    lockfileHashBefore: ctx.before.lockfileHash,
+    lockfileHashAfter: ctx.lockfileHashAfter,
+    needsInstall: ctx.plan.needsInstall,
+    installed,
+    removedArtifacts: ctx.removedArtifacts,
+    plan: ctx.plan
+  }
+}
+
+function prepareSlot(params = {}) {
+  const ctx = prepareSlotWorktree(params)
   let installed = false
-  if (plan.needsInstall && !skipInstall && effectiveInstallCmd) {
-    const [cmd, ...cmdArgs] = effectiveInstallCmd.split(/\s+/).filter(Boolean)
+  if (ctx.plan.needsInstall && !ctx.skipInstall && ctx.effectiveInstallCmd) {
+    emitProgress(`installing dependencies in ${ctx.cleanSlotId}: ${ctx.effectiveInstallCmd}`)
+    const [cmd, ...cmdArgs] = ctx.effectiveInstallCmd.split(/\s+/).filter(Boolean)
     execFileSync(cmd, cmdArgs, {
-      cwd: slotPath,
+      cwd: ctx.slotPath,
       encoding: 'utf8',
-      timeout: 300000,
+      timeout: 360000,
       stdio: ['ignore', 'pipe', 'pipe']
     })
     installed = true
   }
+  return buildPrepareResult(ctx, installed)
+}
 
-  return {
-    ok: true,
-    slotId: cleanSlotId,
-    slotPath,
-    branch,
-    headSha,
-    previousHeldRef,
-    lockfileHashBefore: before.lockfileHash,
-    lockfileHashAfter,
-    needsInstall: plan.needsInstall,
-    installed,
-    removedArtifacts,
-    plan
+async function prepareSlotAsync(params = {}) {
+  const ctx = prepareSlotWorktree(params)
+  let installed = false
+  if (ctx.plan.needsInstall && !ctx.skipInstall && ctx.effectiveInstallCmd) {
+    const label = `installing dependencies in ${ctx.cleanSlotId}: ${ctx.effectiveInstallCmd}`
+    emitProgress(label)
+    const [cmd, ...cmdArgs] = ctx.effectiveInstallCmd.split(/\s+/).filter(Boolean)
+    await runInstallCommandAsync(cmd, cmdArgs, ctx.slotPath, label, 360000, params.heartbeatMs || 15000)
+    installed = true
   }
+  return buildPrepareResult(ctx, installed)
 }
 
 function releaseSlot({ slotPath, pr = null, anchorHeld = false } = {}) {
@@ -908,9 +1399,10 @@ function pushSlotLease({
   pr,
   headRefName,
   expectedHeadSha,
+  headRepository = null,
   isCrossRepository = false,
   allowCrossRepoPush = false,
-  remote = 'origin'
+  remote = null
 } = {}) {
   const num = Number(pr)
   if (!Number.isInteger(num) || num < 1) throw new Error('pr must be a positive integer')
@@ -920,8 +1412,11 @@ function pushSlotLease({
   if (typeof expectedHeadSha !== 'string' || !/^[0-9a-f]{7,40}$/i.test(expectedHeadSha)) {
     throw new Error('expectedHeadSha must be a git commit SHA')
   }
-  if (isCrossRepository && !allowCrossRepoPush) {
-    return { ok: false, errorCode: 'CROSS_REPO_PUSH_BLOCKED', message: 'Cross-repository fork push requires explicit allowCrossRepoPush' }
+  const matchedHeadRemote = headRepository && slotPath && fs.existsSync(slotPath)
+    ? resolveRemoteForRepo(slotPath, headRepository, null)
+    : null
+  if (isCrossRepository && !allowCrossRepoPush && !matchedHeadRemote) {
+    return { ok: false, errorCode: 'CROSS_REPO_PUSH_BLOCKED', message: 'Cross-repository fork push requires a matching local remote or explicit allowCrossRepoPush' }
   }
   const info = inspectSlot(slotPath)
   if (!info.isGitWorktree) {
@@ -937,16 +1432,20 @@ function pushSlotLease({
     return { ok: true, pushed: false, reason: 'no-new-commits', pr: num, headRefName, headSha: info.headSha }
   }
   const cleanRef = headRefName.trim()
+  const targetRemote = (typeof remote === 'string' && remote.trim())
+    ? remote.trim()
+    : (matchedHeadRemote || 'origin')
   runGit(slotPath, [
     'push',
     `--force-with-lease=refs/heads/${cleanRef}:${expectedHeadSha}`,
-    remote,
+    targetRemote,
     `HEAD:refs/heads/${cleanRef}`
   ], { timeout: 120000 })
   return {
     ok: true,
     pushed: true,
     pr: num,
+    remote: targetRemote,
     headRefName: cleanRef,
     previousHeadSha: expectedHeadSha,
     pushedHeadSha: info.headSha
@@ -962,7 +1461,55 @@ function probeBinary(cmd, args) {
   }
 }
 
+function deriveDefaultWorktreeRoot({ repo = '', repoPath = '' } = {}) {
+  const cleanRepo = String(repo || '').trim().replace(/[^a-z0-9._-]+/gi, '-').replace(/^-+|-+$/g, '')
+  if (cleanRepo) return `~/.cindy-shuttle/slots/${cleanRepo.toLowerCase()}`
+  const cleanPath = String(repoPath || '').trim().replace(/[\\/]+$/, '')
+  const base = cleanPath ? path.basename(cleanPath).replace(/[^a-z0-9._-]+/gi, '-').replace(/^-+|-+$/g, '') : ''
+  if (base) return `~/.cindy-shuttle/slots/${base.toLowerCase()}`
+  return ''
+}
+
+function detectRepoInfo({ repoPath = '' } = {}) {
+  let repo = ''
+  let author = ''
+  const expanded = expandHome(repoPath)
+  if (expanded && fs.existsSync(expanded)) {
+    for (const remote of ['upstream', 'origin']) {
+      try {
+        const url = execFileSync('git', ['-C', expanded, 'remote', 'get-url', remote], {
+          encoding: 'utf8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim()
+        const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(url)
+        if (m) {
+          repo = `${m[1]}/${m[2]}`
+          break
+        }
+      } catch {}
+    }
+  }
+  try {
+    const login = execFileSync('gh', ['api', 'user', '--jq', '.login'], {
+      encoding: 'utf8',
+      timeout: 4000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim()
+    if (/^[a-z0-9-]+$/i.test(login)) author = login
+  } catch {}
+  return {
+    ok: true,
+    repo,
+    author,
+    defaultWorktreeRoot: deriveDefaultWorktreeRoot({ repo, repoPath })
+  }
+}
+
 function handleRpc(method, params = {}) {
+  if (method === 'shuttle/detect-repo') {
+    return detectRepoInfo(params)
+  }
   if (method === 'shuttle/health') {
     return {
       ok: true,
@@ -1011,6 +1558,13 @@ function handleRpc(method, params = {}) {
   throw err
 }
 
+async function handleRpcAsync(method, params = {}) {
+  if (method === 'shuttle/prepare-slot') {
+    return await prepareSlotAsync(params)
+  }
+  return handleRpc(method, params)
+}
+
 function startStdioServer() {
   const reply = (payload) => process.stdout.write(JSON.stringify(payload) + '\n')
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
@@ -1024,20 +1578,29 @@ function startStdioServer() {
       reply({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
       return
     }
-    try {
-      const result = handleRpc(req.method, req.params || {})
-      reply({ jsonrpc: '2.0', id: req.id ?? null, result })
-    } catch (err) {
-      reply({
-        jsonrpc: '2.0',
-        id: req.id ?? null,
-        error: { code: err.code || -32000, message: err.message || String(err) }
+    Promise.resolve()
+      .then(() => handleRpcAsync(req.method, req.params || {}))
+      .then((result) => {
+        reply({ jsonrpc: '2.0', id: req.id ?? null, result })
       })
-    }
+      .catch((err) => {
+        reply({
+          jsonrpc: '2.0',
+          id: req.id ?? null,
+          error: { code: err?.code || -32000, message: err?.message || String(err) }
+        })
+      })
   })
 }
 
-if (require.main === module) {
+function shouldAutoStartStdioServer(
+  isMain = require.main === module,
+  hasCindyNodeBridge = Boolean(typeof globalThis !== 'undefined' && globalThis.__CINDY_NODE__)
+) {
+  return Boolean(isMain || hasCindyNodeBridge)
+}
+
+if (shouldAutoStartStdioServer()) {
   startStdioServer()
 }
 
@@ -1045,6 +1608,12 @@ module.exports = {
   DEFAULT_CLEAN_PATHS,
   LOCKFILE_NAMES,
   DEFAULT_DEBOUNCE_HOURS,
+  DEFAULT_HOLD_LABELS,
+  matchHoldPattern,
+  discoverActivePrTriggers,
+  parseGitHubPrUrl,
+  deriveDefaultWorktreeRoot,
+  detectRepoInfo,
   BATCH_PR_SEARCH_QUERY,
   normalizeCheckConclusions,
   normalizeGraphqlPr,
@@ -1059,9 +1628,16 @@ module.exports = {
   planWorktreeSwitch,
   computeLockfileHash,
   removeMatchingArtifacts,
+  parseGithubRepoSlug,
+  listGitRemotes,
+  resolveRemoteForRepo,
   inspectSlot,
   prepareSlot,
+  prepareSlotAsync,
+  runInstallCommandAsync,
   releaseSlot,
   pushSlotLease,
-  handleRpc
+  shouldAutoStartStdioServer,
+  handleRpc,
+  handleRpcAsync
 }
