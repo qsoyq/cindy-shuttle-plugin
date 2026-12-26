@@ -6,7 +6,7 @@
     zh: {
       saved: '已保存', saving: '保存中…', saveFailed: '保存失败：', loading: '读取中…', loadFailed: '读取失败：',
       repoTitle: '目标仓库', repoPathLabel: '本地仓库目录', repoFieldLabel: 'GitHub 仓库', authorFieldLabel: 'PR 作者（留空=全部）',
-      repoPlaceholder: 'owner/repo', authorPlaceholder: '例如：qsoyq',
+      repoPlaceholder: 'owner/repo', authorPlaceholder: 'GitHub 用户名',
       repoHint: '填好本地目录可点「自动识别」补全仓库与账号；工作树槽位默认自动创建在 ~/.cindy-shuttle/slots/，无需手动填写。',
       detectRepo: '自动识别', detecting: '识别中…', detected: '已自动识别仓库与账号', detectEmpty: '未识别到远程或账号，请手动填写', detectFailed: '识别失败：',
       advancedTitle: '高级设置（槽位目录、过滤列表、扫描与通知）',
@@ -67,7 +67,7 @@
     en: {
       saved: 'Saved', saving: 'Saving…', saveFailed: 'Save failed: ', loading: 'Loading…', loadFailed: 'Load failed: ',
       repoTitle: 'Target repository', repoPathLabel: 'Local repo directory', repoFieldLabel: 'GitHub repo', authorFieldLabel: 'PR author (blank = all)',
-      repoPlaceholder: 'owner/repo', authorPlaceholder: 'e.g. octocat',
+      repoPlaceholder: 'owner/repo', authorPlaceholder: 'GitHub username',
       repoHint: 'Click Auto-detect after entering the local path; slot worktrees default automatically to ~/.cindy-shuttle/slots/.',
       detectRepo: 'Auto-detect', detecting: 'Detecting…', detected: 'Detected repo & author', detectEmpty: 'Could not detect repo or login', detectFailed: 'Detect failed: ',
       advancedTitle: 'Advanced settings (slots, filters, scan & notifications)',

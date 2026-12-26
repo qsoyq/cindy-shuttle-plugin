@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -177,5 +177,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.16：补齐后台可观测性与自动化前置检查——(1) 扫描连续失败 ≥2 次主动弹出 error 通知（2 小时防抖），恢复后弹出 success 提示；(2) 插件列表徽标优先透出「⚠️ 扫描异常」与「⚠️ 槽位超时」，不再在出错时静默清空；(3) shuttle_status 新增 health 活性体检字段（扫描耗时/过期判定、连续失败数、超 15 分钟卡顿槽位）；(4) 声明并实现 will-schedule-run 自动化前置检查，支持配合独立值班会话做到有进展/异常/超 35 分钟未扫描/满 2 小时保底打卡才放行、平稳空闲时零 Token 跳过。"
+  "releaseNotes": "0.2.17：设置页「PR 作者」输入框改用通用的 GitHub 用户名提示，中英文界面均不再显示示例账号。"
 }
