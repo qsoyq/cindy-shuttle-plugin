@@ -16,6 +16,10 @@ const DEFAULT_DEBOUNCE_HOURS = 12
 const MAX_DEBOUNCE_HOURS = 168
 const BASELINE_WAIT_COOLDOWN_MS = 2 * 3600 * 1000
 const FAILED_RETRY_BACKOFF_MINUTES = [15, 30, 60, 120]
+const SCAN_FAILURE_ALERT_THRESHOLD = 2
+const SCAN_FAILURE_ALERT_COOLDOWN_MS = 2 * 3600 * 1000
+const STALLED_SLOT_WARN_MS = 15 * 60 * 1000
+const WATCHTOWER_HEARTBEAT_MS = 2 * 3600 * 1000
 const DEFAULT_HOLD_LABELS = ['do-not-merge', 'wip', 'on-hold']
 const VALID_BUCKETS = new Set(['all', 'actionable', 'waiting_ci', 'waiting_human', 'blocked', 'ready', 'excluded'])
 const VALID_ACTIONS = new Set(['pause', 'resume', 'prioritize', 'exclude', 'include', 'manage', 'unmanage', 'release_slot'])
@@ -204,6 +208,10 @@ function defaultState() {
     lastFingerprintAt: null,
     lastDebounce: null,
     lastError: null,
+    consecutiveScanFailures: 0,
+    lastScanErrorAt: null,
+    lastScanAlertAt: null,
+    watchtowerCheckpoints: {},
     totalOpenPrs: 0,
     autoExcludedPrs: [],
     phase: 'ready',
@@ -273,7 +281,14 @@ function compactStateForKv(state, budgetBytes = KV_STATE_BUDGET_BYTES) {
   let collisions = Array.isArray(state.collisions)
     ? state.collisions.slice(0, 20).map(c => ({ path: String(c.path || '').slice(0, 160), prs: (c.prs || []).slice(0, 12) }))
     : []
-  let out = { ...state, items, collisions }
+  const rawCps = state.watchtowerCheckpoints && typeof state.watchtowerCheckpoints === 'object'
+    ? Object.entries(state.watchtowerCheckpoints)
+        .filter(([, v]) => v && typeof v === 'object')
+        .sort((a, b) => Number(b[1].lastAllowedAt || 0) - Number(a[1].lastAllowedAt || 0))
+        .slice(0, 16)
+    : []
+  const watchtowerCheckpoints = Object.fromEntries(rawCps)
+  let out = { ...state, items, collisions, watchtowerCheckpoints }
   if (utf8ByteLength(JSON.stringify(out)) <= budgetBytes) return out
 
   // Stage 1: slim low-priority buckets (waiting_human / excluded) first.
@@ -546,8 +561,50 @@ function summarizeActionableQueue(state, config, now = Date.now(), { allowPush }
   }
 }
 
+function summarizeHealth(state, config, now = Date.now()) {
+  const intervalMs = Math.max(MIN_INTERVAL, Number(config?.intervalMinutes || DEFAULT_INTERVAL)) * 60 * 1000
+  const staleThresholdMs = Math.max(intervalMs * 2 + 5 * 60 * 1000, 35 * 60 * 1000)
+  const lastScanAt = Number(state?.lastScanAt || 0)
+  const scanAgeMs = lastScanAt > 0 ? Math.max(0, now - lastScanAt) : null
+  const scanStale = Boolean(config?.repo) && (lastScanAt === 0 || (scanAgeMs !== null && scanAgeMs > staleThresholdMs))
+
+  const slots = Array.isArray(state?.slots) ? state.slots : []
+  const stalledSlots = []
+  for (const s of slots) {
+    if (!s || (s.status !== 'running' && s.status !== 'preparing') || !s.startedAt) continue
+    const elapsedMs = Math.max(0, now - Number(s.startedAt))
+    if (elapsedMs >= STALLED_SLOT_WARN_MS) {
+      stalledSlots.push({ slotId: s.id, pr: s.pr, elapsedMs })
+    }
+  }
+
+  const consecutiveScanFailures = Number(state?.consecutiveScanFailures || 0)
+  const lastError = typeof state?.lastError === 'string' && state.lastError.trim() ? state.lastError.trim() : null
+  let status = 'ok'
+  if (lastError || consecutiveScanFailures > 0 || scanStale) status = 'error'
+  else if (stalledSlots.length > 0) status = 'warning'
+
+  return {
+    status,
+    scanAgeMs,
+    staleThresholdMs,
+    scanStale,
+    consecutiveScanFailures,
+    lastError,
+    stalledSlots
+  }
+}
+
 function formatBadgePayload(state, config, now = Date.now()) {
   const q = summarizeActionableQueue(state, config, now)
+  const health = summarizeHealth(state, config, now)
+  if (health.lastError) {
+    const summary = q.running > 0 ? `⚠️ 扫描异常 · 运行中 ${q.running}` : '⚠️ 扫描异常（点开查看）'
+    return { type: 'badge', unread: true, summary }
+  }
+  if (health.stalledSlots.length > 0) {
+    return { type: 'badge', unread: true, summary: `⚠️ 槽位超时 · 运行中 ${q.running}` }
+  }
   if (q.running > 0 && q.eligible > 0) {
     return { type: 'badge', unread: true, summary: `运行中 ${q.running} · 待派发 ${q.eligible}` }
   }
@@ -558,6 +615,73 @@ function formatBadgePayload(state, config, now = Date.now()) {
     return { type: 'badge', unread: true, summary: `待派发 ${q.eligible} 条 PR` }
   }
   return { type: 'badge', unread: false }
+}
+
+function latestRunSignature(state) {
+  const first = Array.isArray(state?.recentRuns) && state.recentRuns.length > 0 ? state.recentRuns[0] : null
+  if (!first) return ''
+  return `${first.runId || ''}:${first.pr || ''}:${first.finishedAt || ''}:${first.outcome || ''}`
+}
+
+function evaluateSchedulePreRun(state, config, hookData = {}, now = Date.now()) {
+  const scheduleKey = String(hookData?.scheduleId || 'default')
+  const prev = (state?.watchtowerCheckpoints && typeof state.watchtowerCheckpoints === 'object')
+    ? state.watchtowerCheckpoints[scheduleKey] || null
+    : null
+  const q = summarizeActionableQueue(state, config, now)
+  const health = summarizeHealth(state, config, now)
+  const runSig = latestRunSignature(state)
+  const nextCheckpoint = {
+    lastAllowedAt: now,
+    lastRunKey: runSig,
+    lastError: health.lastError
+  }
+
+  const allow = (reason) => ({
+    action: 'allow',
+    reason: String(reason || '').slice(0, 200),
+    scheduleKey,
+    checkpoint: nextCheckpoint
+  })
+
+  if (hookData?.trigger === 'manual') {
+    return allow('手动触发，立即执行汇报')
+  }
+  if (!prev || !Number(prev.lastAllowedAt)) {
+    return allow('首次巡检打卡')
+  }
+  if (health.lastError) {
+    return allow(`检测到扫描异常：${health.lastError.slice(0, 120)}`)
+  }
+  if (health.scanStale) {
+    const mins = health.scanAgeMs !== null ? Math.round(health.scanAgeMs / 60000) : null
+    return allow(mins !== null ? `超过 ${mins} 分钟未扫描，放行巡检告警` : '尚未完成首次扫描，放行巡检')
+  }
+  if (health.stalledSlots.length > 0) {
+    const desc = health.stalledSlots.map(s => `${s.slotId}(#${s.pr})`).join(', ')
+    return allow(`槽位运行超过 15 分钟：${desc}`)
+  }
+  if (q.running > 0 || q.eligible > 0) {
+    return allow(`活跃队列：运行中 ${q.running} · 待派发 ${q.eligible}`)
+  }
+  if (runSig && runSig !== String(prev.lastRunKey || '')) {
+    return allow('检测到新完成的修复轮次，放行汇总汇报')
+  }
+  if (prev.lastError && !health.lastError) {
+    return allow('扫描异常已恢复，放行恢复汇报')
+  }
+  const elapsedMs = Math.max(0, now - Number(prev.lastAllowedAt || 0))
+  if (elapsedMs >= WATCHTOWER_HEARTBEAT_MS) {
+    return allow('例行 2 小时保底存活打卡')
+  }
+
+  const scanAgeMin = health.scanAgeMs !== null ? Math.round(health.scanAgeMs / 60000) : 0
+  return {
+    action: 'skip',
+    reason: `织梭运行正常且空闲（上次扫描 ${scanAgeMin} 分钟前，0 运行 · 0 待派发）`,
+    scheduleKey,
+    checkpoint: prev
+  }
 }
 
 function formatTaskTitle({ repo = '', pr, slotId = '' } = {}) {
@@ -824,6 +948,7 @@ function createRuntime(host, options = {}) {
       autoExcludedPrs: Array.isArray(state.autoExcludedPrs) ? state.autoExcludedPrs : [],
       counts: summarizeBuckets(state.items),
       queueSummary: summarizeActionableQueue(state, config, nowFn()),
+      health: summarizeHealth(state, config, nowFn()),
       slots: ensureSlots(state.slots, config.slotCount),
       batch: { ...defaultBatch(), ...(state.batch || {}) },
       recentRuns: Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 20) : [],
@@ -1069,12 +1194,24 @@ function createRuntime(host, options = {}) {
 
       if (!res || !res.ok || !res.result?.ok) {
         const msg = res?.message || res?.result?.message || 'Worker scan failed'
+        const now = nowFn()
         state.lastError = msg
+        state.consecutiveScanFailures = Number(state.consecutiveScanFailures || 0) + 1
+        state.lastScanErrorAt = now
+        const shouldAlert = state.consecutiveScanFailures >= SCAN_FAILURE_ALERT_THRESHOLD && (
+          !state.lastScanAlertAt || (now - Number(state.lastScanAlertAt)) >= SCAN_FAILURE_ALERT_COOLDOWN_MS
+        )
+        if (shouldAlert) state.lastScanAlertAt = now
         await persist()
+        if (shouldAlert) {
+          await notifyUser(`织梭扫描连续失败 ${state.consecutiveScanFailures} 次：${String(msg).slice(0, 120)}`, 'error')
+        }
         return { ok: false, errorCode: res?.errorCode || 'SCAN_FAILED', message: msg }
       }
 
       const data = res.result
+      const prevFailures = Number(state.consecutiveScanFailures || 0)
+      const hadAlert = Boolean(state.lastScanAlertAt)
       const changed = !state.lastFingerprint || data.fingerprint !== state.lastFingerprint
       state.lastRepo = data.repo || targetRepo
       state.lastAuthor = data.author || targetAuthor || ''
@@ -1085,12 +1222,18 @@ function createRuntime(host, options = {}) {
       state.lastFingerprint = data.fingerprint
       state.lastDebounce = data.debounce
       state.lastError = null
+      state.consecutiveScanFailures = 0
+      state.lastScanErrorAt = null
+      state.lastScanAlertAt = null
       state.totalOpenPrs = data.totalOpenPrs
       state.autoExcludedPrs = Array.isArray(data.autoExcludedPrs) ? data.autoExcludedPrs : []
       state.items = data.items || []
       state.collisions = data.collisions || []
       state.phase = config.autoDispatch ? 'phase2-auto' : 'phase1-readonly'
       await persist()
+      if (prevFailures >= SCAN_FAILURE_ALERT_THRESHOLD || hadAlert) {
+        await notifyUser('织梭扫描已恢复正常', 'success')
+      }
 
       return {
         ok: true,
@@ -1735,6 +1878,22 @@ function createRuntime(host, options = {}) {
     if (bc && typeof bc.close === 'function') bc.close()
   }
 
+  async function handleSchedulePreRun(hookData = {}) {
+    await load()
+    await reconcileActiveSlots()
+    const verdict = evaluateSchedulePreRun(state, config, hookData, nowFn())
+    if (verdict.action === 'allow') {
+      if (!state.watchtowerCheckpoints || typeof state.watchtowerCheckpoints !== 'object') {
+        state.watchtowerCheckpoints = {}
+      }
+      state.watchtowerCheckpoints[verdict.scheduleKey] = verdict.checkpoint
+      await persist()
+    } else {
+      await updateBadge()
+    }
+    return { action: verdict.action, reason: verdict.reason }
+  }
+
   return {
     load,
     publicSnapshot,
@@ -1745,6 +1904,7 @@ function createRuntime(host, options = {}) {
     backgroundTick,
     handleTool,
     handleUiRequest,
+    handleSchedulePreRun,
     dispose
   }
 }
@@ -1790,7 +1950,23 @@ function formatToolResultMessage(callId, outcome) {
 function bindHostMessages(runtime, host) {
   if (!host || typeof host.onHostMessage !== 'function') return
   host.onHostMessage(async (msg) => {
-    if (!msg || msg.type !== 'tool-call') return
+    if (!msg) return
+    if (msg.type === 'event' && msg.name === 'will-schedule-run') {
+      if (!msg.hookId || typeof runtime.handleSchedulePreRun !== 'function') return
+      try {
+        const verdict = await runtime.handleSchedulePreRun(msg.data || {})
+        await host.send({
+          type: 'event-verdict',
+          hookId: msg.hookId,
+          action: verdict?.action === 'skip' ? 'skip' : 'allow',
+          reason: String(verdict?.reason || '').slice(0, 200)
+        })
+      } catch {
+        // Leave unanswered so host applies the user's configured onFailure policy (e.g. allow).
+      }
+      return
+    }
+    if (msg.type !== 'tool-call') return
     const toolName = typeof msg.tool === 'string' && msg.tool ? msg.tool : msg.name
     try {
       const result = await runtime.handleTool(toolName, msg.args || {}, msg.callId)
@@ -1833,7 +2009,9 @@ if (typeof module !== 'undefined' && module.exports) {
     isPrDebounced,
     selectNextActionablePr,
     summarizeActionableQueue,
+    summarizeHealth,
     formatBadgePayload,
+    evaluateSchedulePreRun,
     buildFixPrompt,
     parseFixReceipt,
     HOST_RESERVED_ERROR_CODES,

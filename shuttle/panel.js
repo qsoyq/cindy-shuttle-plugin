@@ -146,7 +146,16 @@
       })
     }
 
-    if (state.lastError) setStatus(state.lastError, true)
+    if (state.lastError) {
+      setStatus(state.lastError, true)
+    } else if (state.health && Array.isArray(state.health.stalledSlots) && state.health.stalledSlots.length > 0) {
+      var stalledDesc = state.health.stalledSlots.map(function (s) {
+        return s.slotId + ' (#' + s.pr + ', ' + Math.round((s.elapsedMs || 0) / 60000) + 'm)'
+      }).join(', ')
+      setStatus('⚠️ ' + stalledDesc, true)
+    } else if ($('#status') && $('#status').className.indexOf('warn') >= 0) {
+      setStatus('', false)
+    }
   }
 
   function load() {
