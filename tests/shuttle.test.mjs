@@ -3009,3 +3009,162 @@ test('0.2.15 live badge summary distinguishes running, eligible, cooled-down, an
   await rt.handleTool('shuttle_status', {})
   assert.deepEqual(badges.at(-1), { type: 'badge', unread: true, summary: '待派发 2 条 PR' })
 })
+
+test('0.2.16 error/stalled badges, consecutive scan failure alerts, health summary, and will-schedule-run pre-run hook', async () => {
+  const t0 = 1_765_000_000_000
+  const cfg = main.normalizeConfig({ repo: 'owner/repo', author: 'alice', intervalMinutes: 15, allowPush: true })
+
+  // 1) Error & stalled slot badges
+  const stErr = { ...main.defaultState(), lastError: 'gh auth expired', lastScanAt: t0 - 5 * 60_000 }
+  assert.deepEqual(main.formatBadgePayload(stErr, cfg, t0), {
+    type: 'badge',
+    unread: true,
+    summary: '⚠️ 扫描异常（点开查看）'
+  })
+  const stErrRunning = { ...stErr, slots: [{ id: 'slot-1', status: 'running', pr: 12, startedAt: t0 - 60_000 }] }
+  assert.deepEqual(main.formatBadgePayload(stErrRunning, cfg, t0), {
+    type: 'badge',
+    unread: true,
+    summary: '⚠️ 扫描异常 · 运行中 1'
+  })
+  const stStalled = {
+    ...main.defaultState(),
+    lastScanAt: t0 - 5 * 60_000,
+    slots: [{ id: 'slot-1', status: 'running', pr: 12, startedAt: t0 - 16 * 60_000 }]
+  }
+  assert.deepEqual(main.formatBadgePayload(stStalled, cfg, t0), {
+    type: 'badge',
+    unread: true,
+    summary: '⚠️ 槽位超时 · 运行中 1'
+  })
+
+  // 2) summarizeHealth: ok vs stale vs stalled vs error
+  const stHealthy = { ...main.defaultState(), lastScanAt: t0 - 10 * 60_000, slots: [{ id: 'slot-1', status: 'idle', pr: null }] }
+  assert.equal(main.summarizeHealth(stHealthy, cfg, t0).status, 'ok')
+  assert.equal(main.summarizeHealth(stHealthy, cfg, t0).scanStale, false)
+
+  const stStale = { ...stHealthy, lastScanAt: t0 - 40 * 60_000 }
+  assert.equal(main.summarizeHealth(stStale, cfg, t0).scanStale, true)
+  assert.equal(main.summarizeHealth(stStale, cfg, t0).status, 'error')
+  assert.equal(main.summarizeHealth(stStalled, cfg, t0).status, 'warning')
+  assert.equal(main.summarizeHealth(stStalled, cfg, t0).stalledSlots.length, 1)
+
+  // 3) Full runtime: consecutive scan failure notifications (2nd fail alerts, 3rd throttled, recovery alerts) + will-schedule-run verdicts
+  let now = t0
+  let kvBody = {}
+  let scanShouldFail = true
+  const sent = []
+  let onHostMsg = null
+  const fakeFetch = async (url, init = {}) => {
+    if (String(url).includes('/kv')) {
+      if ((init.method || 'GET').toUpperCase() === 'PUT') {
+        kvBody = JSON.parse(init.body)
+        return { ok: true, async json() { return { ok: true } } }
+      }
+      return { ok: true, async json() { return kvBody } }
+    }
+    return { ok: false, status: 404, async json() { return {} } }
+  }
+  const host = {
+    onHostMessage(fn) { onHostMsg = fn },
+    async send(msg) {
+      sent.push(msg)
+      return { ok: true }
+    },
+    node: {
+      async request({ method, params }) {
+        if (method === 'shuttle/scan') {
+          if (scanShouldFail) return { ok: false, errorCode: 'GH_AUTH', message: 'GitHub token expired' }
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              repo: params.repo,
+              author: params.author,
+              scannedAt: now,
+              pagesFetched: 1,
+              totalOpenPrs: 0,
+              fetchedPrs: 0,
+              truncated: false,
+              fingerprint: 'fp-clean',
+              debounce: { changed: false, debounced: false, debounceHours: 12, elapsedMs: 0, remainingMs: 0, nextWakeAt: now + 12 * 3600_000 },
+              counts: { actionable: 0, waiting_ci: 0, waiting_human: 0, blocked: 0, ready: 0, excluded: 0 },
+              collisions: [],
+              items: []
+            }
+          }
+        }
+        return { ok: true, result: {} }
+      }
+    }
+  }
+
+  const rt = main.createRuntime(host, { fetch: fakeFetch, now: () => now, enableTimer: false })
+  main.bindHostMessages(rt, host)
+  await rt.handleUiRequest({ action: 'save-config', payload: { repo: 'owner/repo', author: 'alice', intervalMinutes: 15 } })
+
+  // 1st failure: sets error badge, does not toast yet
+  await rt.handleTool('shuttle_scan', {})
+  assert.deepEqual(sent.filter(m => m.type === 'badge').at(-1), { type: 'badge', unread: true, summary: '⚠️ 扫描异常（点开查看）' })
+  assert.equal(sent.filter(m => m.type === 'notify').length, 0)
+
+  // 2nd consecutive failure: emits error toast
+  now += 60_000
+  await rt.handleTool('shuttle_scan', {})
+  const errToasts = sent.filter(m => m.type === 'notify' && m.tone === 'error')
+  assert.equal(errToasts.length, 1)
+  assert.match(errToasts[0].text, /连续失败 2 次/)
+
+  // 3rd failure within 2h cooldown: no duplicate toast
+  now += 10 * 60_000
+  await rt.handleTool('shuttle_scan', {})
+  assert.equal(sent.filter(m => m.type === 'notify' && m.tone === 'error').length, 1)
+
+  // will-schedule-run during error -> allow
+  await onHostMsg({ type: 'event', name: 'will-schedule-run', hookId: 'hk-1', data: { scheduleId: 'sched-1', trigger: 'cron' } })
+  assert.equal(sent.filter(m => m.type === 'event-verdict').at(-1).action, 'allow')
+
+  // Scan recovers -> clears badge and emits success toast
+  scanShouldFail = false
+  now += 60_000
+  await rt.handleTool('shuttle_scan', {})
+  assert.deepEqual(sent.filter(m => m.type === 'badge').at(-1), { type: 'badge', unread: false })
+  assert.equal(sent.filter(m => m.type === 'notify' && m.tone === 'success').length, 1)
+
+  // will-schedule-run after error recovery -> allow once to report recovery
+  await onHostMsg({ type: 'event', name: 'will-schedule-run', hookId: 'hk-2', data: { scheduleId: 'sched-1', trigger: 'cron' } })
+  const vRec = sent.filter(m => m.type === 'event-verdict').at(-1)
+  assert.equal(vRec.action, 'allow')
+  assert.match(vRec.reason, /恢复/)
+
+  // 15m later, healthy & idle & recent scan -> skip (0 token!)
+  now += 15 * 60_000
+  await rt.handleTool('shuttle_scan', {})
+  await onHostMsg({ type: 'event', name: 'will-schedule-run', hookId: 'hk-3', data: { scheduleId: 'sched-1', trigger: 'cron' } })
+  assert.equal(sent.filter(m => m.type === 'event-verdict').at(-1).action, 'skip')
+
+  // Manual trigger while idle -> always allow
+  await onHostMsg({ type: 'event', name: 'will-schedule-run', hookId: 'hk-4', data: { scheduleId: 'sched-1', trigger: 'manual' } })
+  assert.equal(sent.filter(m => m.type === 'event-verdict').at(-1).action, 'allow')
+
+  // After 40m without a scan -> scanStale triggers allow (dead-man's switch!)
+  now += 40 * 60_000
+  await onHostMsg({ type: 'event', name: 'will-schedule-run', hookId: 'hk-5', data: { scheduleId: 'sched-1', trigger: 'cron' } })
+  const vStale = sent.filter(m => m.type === 'event-verdict').at(-1)
+  assert.equal(vStale.action, 'allow')
+  assert.match(vStale.reason, /未扫描/)
+
+  // Keep scan fresh every 15m, after 2h since last allow -> guaranteed 2h heartbeat allow!
+  for (let i = 0; i < 8; i++) {
+    now += 15 * 60_000
+    await rt.handleTool('shuttle_scan', {})
+  }
+  await onHostMsg({ type: 'event', name: 'will-schedule-run', hookId: 'hk-6', data: { scheduleId: 'sched-1', trigger: 'cron' } })
+  const vHb = sent.filter(m => m.type === 'event-verdict').at(-1)
+  assert.equal(vHb.action, 'allow')
+  assert.match(vHb.reason, /2 小时/)
+
+  // Manifest declares will-schedule-run hook
+  const manifest = JSON.parse(readFileSync('shuttle/ghost.json', 'utf8'))
+  assert.ok(Array.isArray(manifest.subscribe?.hooks) && manifest.subscribe.hooks.includes('will-schedule-run'))
+})

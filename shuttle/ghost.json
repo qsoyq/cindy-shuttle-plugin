@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.15",
+  "version": "0.2.16",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -40,6 +40,9 @@
   "notify": true,
   "confirm": true,
   "badge": true,
+  "subscribe": {
+    "hooks": ["will-schedule-run"]
+  },
   "locales": {
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
@@ -174,5 +177,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.15：优化插件列表徽标与状态面板的动态待修摘要——不再展示上次扫描的原始 actionable 总数，改为实时区分并展示「运行中 X · 待派发 Y」「运行中 X」「待派发 Y 条 PR」，当全部待修 PR 已推送、进入冷却或被暂停/排除时自动清空未读红点；在启动恢复、派发、槽位回收、队列控制、配置变更与冷却到期时实时刷新徽标，并在 shuttle_status 与状态面板补充 queueSummary 分项展示。"
+  "releaseNotes": "0.2.16：补齐后台可观测性与自动化前置检查——(1) 扫描连续失败 ≥2 次主动弹出 error 通知（2 小时防抖），恢复后弹出 success 提示；(2) 插件列表徽标优先透出「⚠️ 扫描异常」与「⚠️ 槽位超时」，不再在出错时静默清空；(3) shuttle_status 新增 health 活性体检字段（扫描耗时/过期判定、连续失败数、超 15 分钟卡顿槽位）；(4) 声明并实现 will-schedule-run 自动化前置检查，支持配合独立值班会话做到有进展/异常/超 35 分钟未扫描/满 2 小时保底打卡才放行、平稳空闲时零 Token 跳过。"
 }
