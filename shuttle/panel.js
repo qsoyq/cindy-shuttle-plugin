@@ -146,7 +146,9 @@
       })
     }
 
-    if (state.lastError) {
+    if (state.health && state.health.alert) {
+      setStatus([state.health.alert, state.lastError].filter(Boolean).join(' · '), true)
+    } else if (state.lastError) {
       setStatus(state.lastError, true)
     } else if (state.health && Array.isArray(state.health.stalledSlots) && state.health.stalledSlots.length > 0) {
       var stalledDesc = state.health.stalledSlots.map(function (s) {
