@@ -19,6 +19,7 @@ const FAILED_RETRY_BACKOFF_MINUTES = [15, 30, 60, 120]
 const SCAN_FAILURE_ALERT_THRESHOLD = 2
 const SCAN_FAILURE_ALERT_COOLDOWN_MS = 2 * 3600 * 1000
 const STALLED_SLOT_WARN_MS = 15 * 60 * 1000
+const RECONCILING_REVIEW_GRACE_MS = 5 * 60 * 1000
 const WATCHTOWER_HEARTBEAT_MS = 2 * 3600 * 1000
 const DEFAULT_HOLD_LABELS = ['do-not-merge', 'wip', 'on-hold']
 const VALID_BUCKETS = new Set(['all', 'actionable', 'waiting_ci', 'waiting_human', 'blocked', 'ready', 'excluded'])
@@ -172,6 +173,9 @@ function emptySlot(id) {
     runId: null,
     runStatus: null,
     runError: null,
+    reconcilingSince: null,
+    lastActivityAt: null,
+    activitySignature: null,
     sessionMode: null,
     hidden: false,
     lockfileHash: null,
@@ -440,6 +444,9 @@ function applyControlAction(config, state, { action, pr, reason = '' }, now = Da
             runId: null,
             runStatus: null,
             runError: null,
+            reconcilingSince: null,
+            lastActivityAt: null,
+            activitySignature: null,
             sessionMode: null,
             hidden: false,
             startedAt: null,
@@ -677,8 +684,18 @@ function summarizeHealth(state, config, now = Date.now()) {
 
   const slots = Array.isArray(state?.slots) ? state.slots : []
   const stalledSlots = []
+  const observingSlots = []
   for (const s of slots) {
-    if (!s || (s.status !== 'running' && s.status !== 'preparing') || !s.startedAt) continue
+    if (!s || (s.status !== 'running' && s.status !== 'preparing')) continue
+    if (s.status === 'running' && s.runStatus === 'reconciling' && !s.needsReview) {
+      observingSlots.push({
+        slotId: s.id,
+        pr: s.pr,
+        reconcilingSince: s.reconcilingSince || null,
+        lastActivityAt: s.lastActivityAt || null
+      })
+    }
+    if (!s.startedAt) continue
     const elapsedMs = Math.max(0, now - Number(s.startedAt))
     if (elapsedMs >= STALLED_SLOT_WARN_MS) {
       stalledSlots.push({ slotId: s.id, pr: s.pr, elapsedMs })
@@ -701,7 +718,8 @@ function summarizeHealth(state, config, now = Date.now()) {
     scanStale,
     consecutiveScanFailures,
     lastError,
-    stalledSlots
+    stalledSlots,
+    observingSlots
   }
 }
 
@@ -966,6 +984,79 @@ function isTaskBusyError(err) {
   return /TASK_BUSY|still working/i.test(String(err.message || err))
 }
 
+function fnv1aHex(input) {
+  const str = String(input || '')
+  let hash = 0x811c9dc5
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+function summarizeMessageEntry(msg) {
+  const id = String(msg?.id ?? msg?.messageId ?? '')
+  const role = String(msg?.role ?? msg?.sender ?? msg?.type ?? '')
+  const ts = parseMessageTimestamp(msg?.updatedAt ?? msg?.createdAt ?? msg?.timestamp) || 0
+  const text = extractMessageText(msg)
+  const parts = []
+  if (Array.isArray(msg?.content)) {
+    for (const block of msg.content) {
+      if (!block || typeof block !== 'object') continue
+      const bType = String(block.type || '')
+      const bId = String(block.id || block.tool_use_id || block.call_id || '')
+      const bName = String(block.name || '')
+      const bLen = typeof block.text === 'string'
+        ? block.text.length
+        : typeof block.content === 'string'
+          ? block.content.length
+          : 0
+      parts.push(`${bType}:${bId}:${bName}:${bLen}`)
+    }
+  }
+  const extraCalls = Array.isArray(msg?.toolCalls)
+    ? msg.toolCalls.length
+    : Array.isArray(msg?.tool_calls)
+      ? msg.tool_calls.length
+      : Array.isArray(msg?.parts)
+        ? msg.parts.length
+        : 0
+  const tail = text.length > 64 ? text.slice(-64) : text
+  return `${id}|${role}|${ts}|${text.length}|${extraCalls}|${parts.join(',')}|${tail}`
+}
+
+function mergeActivitySignature(prevSig, segments) {
+  const prevMap = {}
+  const hadPrev = typeof prevSig === 'string' && prevSig.trim().length > 0
+  if (hadPrev) {
+    for (const part of prevSig.split('|')) {
+      const idx = part.indexOf('=')
+      if (idx > 0) prevMap[part.slice(0, idx)] = part.slice(idx + 1)
+    }
+  }
+  const nextMap = { ...prevMap }
+  let changed = false
+  const keys = ['m', 'p', 'r', 't']
+  for (const key of keys) {
+    const seg = segments && segments[key]
+    if (!seg || typeof seg.value !== 'string') continue
+    if (Object.prototype.hasOwnProperty.call(prevMap, key)) {
+      if (prevMap[key] !== seg.value) {
+        nextMap[key] = seg.value
+        changed = true
+      }
+    } else {
+      nextMap[key] = seg.value
+      if (hadPrev && seg.nonEmpty) changed = true
+    }
+  }
+  const signature = keys
+    .filter(k => nextMap[k] !== undefined)
+    .map(k => `${k}=${nextMap[k]}`)
+    .join('|') || null
+  return { signature, changed }
+}
+
 function createKvStore(host, fetchImpl) {
   if (host && host.kv && typeof host.kv.get === 'function' && typeof host.kv.set === 'function') {
     return {
@@ -1087,7 +1178,8 @@ function createRuntime(host, options = {}) {
       }
       const message = slot.id + ' preparation timed out for PR #' + slot.pr
       Object.assign(slot, { status: 'idle', pr: null, startedAt: null, updatedAt: now,
-        needsReview: false, lastOutcome: 'prepare_timeout', lastSummary: message })
+        needsReview: false, reconcilingSince: null, lastActivityAt: null, activitySignature: null,
+        lastOutcome: 'prepare_timeout', lastSummary: message })
       changed = true
     }
     return changed
@@ -1176,43 +1268,174 @@ function createRuntime(host, options = {}) {
     }
   }
 
-  async function readFinalAssistantBody(taskId, outputMessageId, { minCreatedAt = null, maxPages = 50 } = {}) {
-    if (!taskId || !host || !host.tasks || typeof host.tasks.readMessages !== 'function') return ''
+  let cachedTaskCaps = null
+  async function getTaskCapabilities() {
+    if (cachedTaskCaps !== null) return cachedTaskCaps
+    if (!host?.tasks || typeof host.tasks.capabilities !== 'function') {
+      cachedTaskCaps = {}
+      return cachedTaskCaps
+    }
+    try {
+      const caps = await host.tasks.capabilities()
+      cachedTaskCaps = caps && typeof caps === 'object' ? caps : {}
+      return cachedTaskCaps
+    } catch {
+      return {}
+    }
+  }
+
+  async function inspectTaskMessages(taskId, outputMessageId, { minCreatedAt = null, maxPages = 50 } = {}) {
+    if (!taskId || !host || !host.tasks || typeof host.tasks.readMessages !== 'function') {
+      return { ok: false, body: '', segment: null }
+    }
     let after = undefined
     let matchedText = ''
     let lastAssistantText = ''
+    let msgCount = 0
+    const tokens = []
     const minTs = parseMessageTimestamp(minCreatedAt)
     const pageLimit = Math.max(1, Math.min(200, Math.floor(Number(maxPages) || 50)))
-    for (let pageIdx = 0; pageIdx < pageLimit; pageIdx++) {
-      const req = { taskId, limit: 50 }
-      if (after) req.after = after
-      const msgRes = await host.tasks.readMessages(req)
-      const list = Array.isArray(msgRes?.items)
-        ? msgRes.items
-        : Array.isArray(msgRes?.messages)
-          ? msgRes.messages
-          : Array.isArray(msgRes)
-            ? msgRes
-            : []
-      for (const m of list) {
-        if (!m || typeof m !== 'object') continue
-        const body = extractMessageText(m)
-        if (outputMessageId && (m.id === outputMessageId || m.messageId === outputMessageId)) {
-          if (body) matchedText = body
-        }
-        if (m.role === 'assistant' || m.sender === 'assistant') {
-          if (minTs !== null) {
-            const msgTs = parseMessageTimestamp(m.createdAt ?? m.timestamp)
-            if (msgTs !== null && msgTs < minTs - 5000) continue
+    try {
+      for (let pageIdx = 0; pageIdx < pageLimit; pageIdx++) {
+        const req = { taskId, limit: 50 }
+        if (after) req.after = after
+        const msgRes = await host.tasks.readMessages(req)
+        const list = Array.isArray(msgRes?.items)
+          ? msgRes.items
+          : Array.isArray(msgRes?.messages)
+            ? msgRes.messages
+            : Array.isArray(msgRes)
+              ? msgRes
+              : []
+        for (const m of list) {
+          if (!m || typeof m !== 'object') continue
+          const body = extractMessageText(m)
+          const msgTs = parseMessageTimestamp(m.createdAt ?? m.timestamp ?? m.updatedAt)
+          const inWindow = minTs === null || msgTs === null || msgTs >= minTs - 5000
+          if (inWindow) {
+            msgCount++
+            tokens.push(summarizeMessageEntry(m))
           }
-          if (body) lastAssistantText = body
+          if (outputMessageId && (m.id === outputMessageId || m.messageId === outputMessageId)) {
+            if (body) matchedText = body
+          }
+          if (m.role === 'assistant' || m.sender === 'assistant') {
+            if (minTs !== null && msgTs !== null && msgTs < minTs - 5000) continue
+            if (body) lastAssistantText = body
+          }
+        }
+        if (matchedText && !minCreatedAt) break
+        if (!msgRes?.nextCursor || list.length === 0) break
+        after = msgRes.nextCursor
+      }
+      return {
+        ok: true,
+        body: matchedText || lastAssistantText,
+        segment: {
+          value: `${msgCount}:${fnv1aHex(tokens.join('\n'))}`,
+          nonEmpty: msgCount > 0
         }
       }
-      if (matchedText) return matchedText
-      if (!msgRes?.nextCursor || list.length === 0) break
-      after = msgRes.nextCursor
+    } catch {
+      return { ok: false, body: '', segment: null }
     }
-    return matchedText || lastAssistantText
+  }
+
+  async function readFinalAssistantBody(taskId, outputMessageId, opts = {}) {
+    const res = await inspectTaskMessages(taskId, outputMessageId, opts)
+    return res.body || ''
+  }
+
+  async function inspectRunProgress(taskId, runId, { maxPages = 20 } = {}) {
+    if (!taskId || !runId || !host?.tasks || typeof host.tasks.readMessages !== 'function') return null
+    const caps = await getTaskCapabilities()
+    if (caps?.runProgress !== true) return null
+    let after = undefined
+    let progCount = 0
+    const tokens = []
+    const pageLimit = Math.max(1, Math.min(50, Math.floor(Number(maxPages) || 20)))
+    try {
+      for (let pageIdx = 0; pageIdx < pageLimit; pageIdx++) {
+        const req = { taskId, progressForRun: runId, limit: 50 }
+        if (after) req.after = after
+        const msgRes = await host.tasks.readMessages(req)
+        const list = Array.isArray(msgRes?.items)
+          ? msgRes.items
+          : Array.isArray(msgRes?.messages)
+            ? msgRes.messages
+            : Array.isArray(msgRes)
+              ? msgRes
+              : []
+        for (const m of list) {
+          if (!m || typeof m !== 'object') continue
+          progCount++
+          tokens.push(summarizeMessageEntry(m))
+        }
+        if (!msgRes?.nextCursor || list.length === 0) break
+        after = msgRes.nextCursor
+      }
+      return {
+        value: `${progCount}:${fnv1aHex(tokens.join('\n'))}`,
+        nonEmpty: progCount > 0
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async function inspectTaskMetadata(taskId) {
+    if (!taskId || !host?.tasks || typeof host.tasks.get !== 'function') {
+      return { taskBusy: false, segment: null }
+    }
+    try {
+      const task = await host.tasks.get({ taskId })
+      if (!task || typeof task !== 'object') return { taskBusy: false, segment: null }
+      const taskBusy = task.taskBusy === true || task.busy === true || task.isBusy === true
+      const ts = Math.max(
+        parseMessageTimestamp(task.lastActivityAt) || 0,
+        parseMessageTimestamp(task.updatedAt) || 0,
+        parseMessageTimestamp(task.lastMessageAt) || 0
+      )
+      const rev = task.revision != null ? String(task.revision) : ''
+      const activeRunId = typeof task.activeRunId === 'string' ? task.activeRunId : ''
+      const nonEmpty = Boolean(taskBusy || ts > 0 || rev || activeRunId)
+      return {
+        taskBusy,
+        segment: nonEmpty ? { value: `${ts}:${rev}:${activeRunId}`, nonEmpty: true } : null
+      }
+    } catch {
+      return { taskBusy: false, segment: null }
+    }
+  }
+
+  async function inspectReconcilingActivity(slot, run) {
+    const msgInfo = await inspectTaskMessages(slot.taskId, run?.outputMessageId || null, {
+      minCreatedAt: slot.startedAt || null
+    })
+    const progSegment = await inspectRunProgress(slot.taskId, slot.runId)
+    const taskMeta = await inspectTaskMetadata(slot.taskId)
+    const previewText = typeof run?.preview?.text === 'string' ? run.preview.text : ''
+    const runTs = Math.max(
+      parseMessageTimestamp(run?.lastActivityAt) || 0,
+      parseMessageTimestamp(run?.updatedAt) || 0,
+      parseMessageTimestamp(run?.heartbeatAt) || 0
+    )
+    const runOutputId = String(run?.outputMessageId || '')
+    const runTail = previewText.length > 64 ? previewText.slice(-64) : previewText
+    const runSegment = {
+      value: `${runTs}:${previewText.length}:${fnv1aHex(`${runOutputId}|${runTail}`)}`,
+      nonEmpty: Boolean(runTs > 0 || previewText.length > 0 || runOutputId)
+    }
+    return {
+      body: msgInfo.body || '',
+      taskBusy: taskMeta.taskBusy,
+      segments: {
+        m: msgInfo.segment,
+        p: progSegment,
+        r: runSegment,
+        t: taskMeta.segment
+      }
+    }
   }
 
   async function callWorker(method, params, { callId, timeoutMs = 60000, maxTotalMs } = {}) {
@@ -1269,26 +1492,44 @@ function createRuntime(host, options = {}) {
       let alreadyArchived = false
 
       if (status === 'reconciling') {
+        const now = nowFn()
         // Host explicitly reports the session still has an active resumed execution.
         if (run?.taskBusy === true) {
-          if (slot.needsReview) {
+          const recSince = slot.reconcilingSince || now
+          if (slot.reconcilingSince !== recSince || slot.lastActivityAt !== now || slot.needsReview) {
+            slot.reconcilingSince = recSince
+            slot.lastActivityAt = now
             slot.needsReview = false
             changed = true
           }
           continue
         }
 
-        let candidateReceipt = null
-        try {
-          const body = await readFinalAssistantBody(slot.taskId, run?.outputMessageId || null, {
-            minCreatedAt: slot.startedAt || null
-          })
-          if (body) candidateReceipt = parseFixReceipt(body)
-        } catch {}
+        const activity = await inspectReconcilingActivity(slot, run)
+        const candidateReceipt = activity.body ? parseFixReceipt(activity.body) : null
 
         if (!isVerifiedReceiptForSlot(candidateReceipt, slot)) {
-          if (!slot.needsReview) {
-            slot.needsReview = true
+          const prevSince = Number(slot.reconcilingSince || 0) || null
+          const prevLastActivity = Number(slot.lastActivityAt || 0) || null
+          const merged = mergeActivitySignature(slot.activitySignature, activity.segments)
+          const firstObservation = prevSince === null
+          const hasActivity = activity.taskBusy === true || (!firstObservation && merged.changed)
+
+          const nextSince = prevSince || now
+          const nextLastActivity = (firstObservation || hasActivity) ? now : (prevLastActivity || nextSince)
+          const quietMs = Math.max(0, now - nextLastActivity)
+          const nextNeedsReview = !hasActivity && quietMs >= RECONCILING_REVIEW_GRACE_MS
+
+          if (
+            slot.reconcilingSince !== nextSince ||
+            slot.lastActivityAt !== nextLastActivity ||
+            slot.activitySignature !== merged.signature ||
+            slot.needsReview !== nextNeedsReview
+          ) {
+            slot.reconcilingSince = nextSince
+            slot.lastActivityAt = nextLastActivity
+            slot.activitySignature = merged.signature
+            slot.needsReview = nextNeedsReview
             changed = true
           }
           continue
@@ -1323,7 +1564,17 @@ function createRuntime(host, options = {}) {
             alreadyArchived = true
           } catch (archiveErr) {
             if (isTaskBusyError(archiveErr)) {
-              if (slot.needsReview) {
+              const recSince = slot.reconcilingSince || now
+              const merged = mergeActivitySignature(slot.activitySignature, activity.segments)
+              if (
+                slot.reconcilingSince !== recSince ||
+                slot.lastActivityAt !== now ||
+                slot.activitySignature !== merged.signature ||
+                slot.needsReview
+              ) {
+                slot.reconcilingSince = recSince
+                slot.lastActivityAt = now
+                slot.activitySignature = merged.signature
                 slot.needsReview = false
                 changed = true
               }
@@ -1355,13 +1606,19 @@ function createRuntime(host, options = {}) {
         reconciledFrom = 'reconciling'
         preParsedReceipt = candidateReceipt
         effectiveStatus = candidateReceipt.outcome === 'failed' ? 'failed' : 'completed'
-        if (slot.needsReview) {
+        if (slot.needsReview || slot.reconcilingSince != null || slot.lastActivityAt != null || slot.activitySignature != null) {
           slot.needsReview = false
+          slot.reconcilingSince = null
+          slot.lastActivityAt = null
+          slot.activitySignature = null
           changed = true
         }
       } else if (!TERMINAL_RUN_STATUSES.has(status)) {
-        if (slot.needsReview) {
+        if (slot.needsReview || slot.reconcilingSince != null || slot.lastActivityAt != null || slot.activitySignature != null) {
           slot.needsReview = false
+          slot.reconcilingSince = null
+          slot.lastActivityAt = null
+          slot.activitySignature = null
           changed = true
         }
         continue
@@ -1429,6 +1686,9 @@ function createRuntime(host, options = {}) {
       slot.runId = null
       slot.runStatus = null
       slot.runError = null
+      slot.reconcilingSince = null
+      slot.lastActivityAt = null
+      slot.activitySignature = null
       slot.sessionMode = null
       slot.hidden = false
       slot.startedAt = null
@@ -1764,7 +2024,8 @@ function createRuntime(host, options = {}) {
     const preparationId = [slotId, target.number, now, Math.random().toString(36).slice(2)].join('-')
     try {
       setSlot({ status: 'preparing', pr: target.number, preparationId, preparationRoot: effectiveWorktreeRoot,
-        needsReview: false, creatingTask: false, taskId: null, runId: null, runStatus: null, runError: null, startedAt: now, updatedAt: now })
+        needsReview: false, creatingTask: false, taskId: null, runId: null, runStatus: null, runError: null,
+        reconcilingSince: null, lastActivityAt: null, activitySignature: null, startedAt: now, updatedAt: now })
       await persist()
 
       uncertain = true
@@ -1867,6 +2128,9 @@ function createRuntime(host, options = {}) {
         runId,
         runStatus: String(sent?.status || 'running').toLowerCase(),
         runError: null,
+        reconcilingSince: null,
+        lastActivityAt: null,
+        activitySignature: null,
         needsReview: false,
         sessionMode: effectiveSessionMode,
         hidden: createdHidden,
@@ -2569,6 +2833,8 @@ if (typeof module !== 'undefined' && module.exports) {
     buildFixPrompt,
     parseFixReceipt,
     isVerifiedReceiptForSlot,
+    mergeActivitySignature,
+    RECONCILING_REVIEW_GRACE_MS,
     HOST_RESERVED_ERROR_CODES,
     sanitizeErrorCode,
     formatToolResultMessage,
