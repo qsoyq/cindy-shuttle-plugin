@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.20",
+  "version": "0.2.21",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -181,5 +181,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.20：修复 Cindy 重启续跑后原运行记录进入 reconciling 导致槽位滞留的问题。补齐 interrupted 终态识别并立即透出宿主运行态与待核实提示；仅在校验到匹配本 PR 与 expectedHeadSha 的最终回执、工作树无未提交脏改动且确认任务已空闲（防 TASK_BUSY 并发误回收）后自动完成对账并锚定本地未推送提交；shuttle_control(release_slot) 支持先对账及在核实空闲后通过 force: true 安全释放。无需新增权限。"
+  "releaseNotes": "0.2.21：为 reconciling 状态增加 5 分钟观察期与任务活动二次核实，减少短暂对账窗口触发的人工核实误报。首次进入 reconciling 时先观察不告警；持续检测消息、轮次进展（runProgress）、流式预览与任务活跃元数据变化，有新活动继续观察，恢复 running 自动清零异常计时，拿到有效回执仍按原有安全规则回收槽位；仅在连续 5 分钟状态不明且无新活动时标记需人工核实，同时完整保留 15 分钟运行超时告警与槽位防误释放安全边界。无需新增权限。"
 }

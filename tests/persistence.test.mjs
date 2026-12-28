@@ -374,8 +374,9 @@ test('interrupted host run settles as terminal failure, anchors unpushed commits
   assert.equal(saved.state.recentRuns[0].heldRef, 'refs/shuttle/held/1')
 })
 
-test('reconciling run surfaces status immediately and blocks auto-release on missing/mismatched/stale receipts, TASK_BUSY, or dirty worktree', async t => {
+test('reconciling run surfaces status immediately, observes before alerting, and blocks auto-release on missing/mismatched/stale receipts, TASK_BUSY, or dirty worktree', async t => {
   const sha = 'b'.repeat(40)
+  let clock = now
   let runResp = { runId: 'run-rec', status: 'reconciling', error: 'No matching live execution or pending input' }
   let messages = []
   let dirty = false
@@ -383,7 +384,9 @@ test('reconciling run surfaces status immediately and blocks auto-release on mis
   const releaseCalls = []
 
   const { rt, saved } = runtime(t, {
+    clock: () => clock,
     state: {
+      lastScanAt: now,
       slots: [{
         id: 'slot-1', pr: 27672, status: 'running', taskId: 'task-27672', runId: 'run-rec',
         slotPath: '/slots/slot-1', expectedHeadSha: sha, prFingerprint: 'fp-27672',
@@ -411,31 +414,44 @@ test('reconciling run surfaces status immediately and blocks auto-release on mis
     }
   })
 
-  // 1) No receipt yet -> immediately flags needsReview and surfaces runStatus/runError.
+  // 1) First reconciling without receipt -> surfaces runStatus/runError and enters 5m observation without alerting.
   await rt.load()
   assert.equal(saved.state.slots[0].status, 'running')
-  assert.equal(saved.state.slots[0].needsReview, true)
+  assert.equal(saved.state.slots[0].needsReview, false)
   assert.equal(saved.state.slots[0].runStatus, 'reconciling')
+  assert.equal(saved.state.slots[0].reconcilingSince, clock)
+  assert.equal(saved.state.slots[0].lastActivityAt, clock)
   assert.match(saved.state.slots[0].runError, /No matching live execution/)
-  assert.equal(rt.publicSnapshot().health.status, 'error')
-  assert.deepEqual(rt.publicSnapshot().health.uncertainSlots, ['slot-1'])
-  assert.equal((await rt.handleSchedulePreRun({ trigger: 'cron' })).action, 'allow')
+  assert.equal(rt.publicSnapshot().health.status, 'ok')
+  assert.deepEqual(rt.publicSnapshot().health.uncertainSlots, [])
+  assert.equal(rt.publicSnapshot().health.observingSlots.length, 1)
+  assert.equal(rt.publicSnapshot().health.observingSlots[0].slotId, 'slot-1')
 
-  // 2) Mismatched PR or stale timestamp receipt -> still rejected.
+  // 2) Mismatched PR or stale timestamp receipt -> rejected; after 5m without new activity, escalates to needsReview.
   messages = [
     { id: 'm1', role: 'assistant', createdAt: now - 500000, content: '```shuttle-receipt\n' + JSON.stringify({ pr: 27672, expectedHeadSha: sha, outcome: 'verified_local', summary: 'stale' }) + '\n```' },
     { id: 'm2', role: 'assistant', createdAt: now - 10000, content: '```shuttle-receipt\n' + JSON.stringify({ pr: 99999, expectedHeadSha: sha, outcome: 'pushed', summary: 'wrong pr' }) + '\n```' }
   ]
   await rt.reconcileActiveSlots()
   assert.equal(saved.state.slots[0].status, 'running')
-  assert.equal(saved.state.slots[0].needsReview, true)
+  assert.equal(saved.state.slots[0].needsReview, false)
   assert.equal(releaseCalls.length, 0)
 
-  // 3) Host explicitly says taskBusy: true -> clears needsReview and keeps waiting.
+  clock += main.RECONCILING_REVIEW_GRACE_MS
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, true)
+  assert.equal(rt.publicSnapshot().health.status, 'error')
+  assert.deepEqual(rt.publicSnapshot().health.uncertainSlots, ['slot-1'])
+  assert.equal((await rt.handleSchedulePreRun({ trigger: 'cron' })).action, 'allow')
+  assert.equal(releaseCalls.length, 0)
+
+  // 3) Host explicitly says taskBusy: true -> clears needsReview, refreshes activity, and keeps waiting.
   runResp = { runId: 'run-rec', status: 'reconciling', taskBusy: true, error: 'Resumed turn running' }
   await rt.reconcileActiveSlots()
   assert.equal(saved.state.slots[0].status, 'running')
   assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].lastActivityAt, clock)
 
   // 4) Valid receipt + clean worktree + archive throws TASK_BUSY -> still running, never touches worktree.
   runResp = { runId: 'run-rec', status: 'reconciling', error: 'No matching live execution' }
@@ -448,7 +464,7 @@ test('reconciling run surfaces status immediately and blocks auto-release on mis
   assert.equal(saved.state.slots[0].needsReview, false)
   assert.equal(releaseCalls.length, 0)
 
-  // 5) Valid receipt + dirty worktree -> refuses archive and release, flags needsReview.
+  // 5) Valid receipt + dirty worktree -> refuses archive and release, flags needsReview immediately.
   dirty = true
   archiveMode = 'ok'
   await rt.reconcileActiveSlots()
@@ -457,12 +473,15 @@ test('reconciling run surfaces status immediately and blocks auto-release on mis
   assert.match(saved.state.slots[0].runError, /uncommitted changes/)
   assert.equal(releaseCalls.length, 0)
 
-  // 6) Clean worktree + archive succeeds -> safely auto-reconciles, anchors heldRef, frees slot, preserves 12h debounce.
+  // 6) Clean worktree + archive succeeds -> safely auto-reconciles, anchors heldRef, frees slot, clears observation state, preserves 12h debounce.
   dirty = false
   await rt.reconcileActiveSlots()
   assert.equal(saved.state.slots[0].status, 'idle')
   assert.equal(saved.state.slots[0].needsReview, false)
   assert.equal(saved.state.slots[0].runStatus, null)
+  assert.equal(saved.state.slots[0].reconcilingSince, null)
+  assert.equal(saved.state.slots[0].lastActivityAt, null)
+  assert.equal(saved.state.slots[0].activitySignature, null)
   assert.equal(releaseCalls.length, 1)
   assert.equal(releaseCalls[0].anchorHeld, true)
   assert.equal(saved.state.recentRuns[0].status, 'completed')
@@ -471,7 +490,7 @@ test('reconciling run surfaces status immediately and blocks auto-release on mis
   assert.equal(saved.state.recentRuns[0].heldRef, 'refs/shuttle/held/27672')
   assert.equal(saved.state.dispatchedPrs[27672].status, 'completed')
   assert.equal(saved.state.dispatchedPrs[27672].ok, true)
-  assert.equal(main.isPrDebounced(saved.state, config, { number: 27672, prFingerprint: 'fp-27672' }, now + 3600000), true)
+  assert.equal(main.isPrDebounced(saved.state, config, { number: 27672, prFingerprint: 'fp-27672' }, clock + 3600000), true)
 })
 
 test('reconciling blocked_human reveals hidden task and holds slot until host confirms idle', async t => {
@@ -626,4 +645,155 @@ test('shuttle_control release_slot reconciles first, blocks force on active runs
   assert.equal(saved.state.dispatchedPrs[1].status, 'released_manually')
   assert.equal(saved.state.recentRuns[0].outcome, 'released_manually')
   assert.equal(saved.state.recentRuns[0].heldRef, 'refs/shuttle/held/1')
+})
+
+test('reconciling observation resets on message/progress/preview/metadata activity, ignores transient read errors, clears on running recovery, and preserves 15m stall alert', async t => {
+  const sha = 'e'.repeat(40)
+  let clock = now
+  let runResp = { runId: 'run-obs', status: 'reconciling', error: 'Transient reconnect' }
+  let messages = [{ id: 'u1', role: 'user', createdAt: now - 2 * minute, content: 'Fix PR #1' }]
+  let progressItems = []
+  let taskMeta = { taskId: 'task-obs', status: 'active', lastActivityAt: now - 2 * minute, revision: 1 }
+  let failReads = false
+
+  const { rt, saved } = runtime(t, {
+    clock: () => clock,
+    state: {
+      lastScanAt: now,
+      slots: [{
+        id: 'slot-1', pr: 1, status: 'running', taskId: 'task-obs', runId: 'run-obs',
+        slotPath: '/slots/slot-1', expectedHeadSha: sha, prFingerprint: 'abc',
+        startedAt: now - 2 * minute
+      }]
+    },
+    tasks: {
+      capabilities: async () => ({ runProgress: true, runPreview: true }),
+      getRun: async () => runResp,
+      get: async () => {
+        if (failReads) throw new Error('TEMP_READ_ERR')
+        return taskMeta
+      },
+      readMessages: async req => {
+        if (failReads) throw new Error('TEMP_READ_ERR')
+        if (req.progressForRun) return { items: progressItems, nextCursor: null }
+        return { items: messages, nextCursor: null }
+      }
+    }
+  })
+
+  // First reconciling at 2m runtime -> observation period, no alert, no duplicate dispatch.
+  await rt.load()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].reconcilingSince, clock)
+  assert.equal(saved.state.slots[0].lastActivityAt, clock)
+  assert.equal(rt.publicSnapshot().health.status, 'ok')
+  assert.equal(rt.publicSnapshot().health.alert, '')
+  assert.equal((await rt.dispatchFixRound({ pr: 1 })).errorCode, 'PR_ALREADY_ACTIVE')
+
+  // 4 minutes quiet -> still observing.
+  clock += 4 * minute
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].lastActivityAt, now)
+
+  // New message activity at +4.5m -> resets quiet clock, stays observing past 5m total reconciling time.
+  clock += 30000
+  messages = [...messages, { id: 'a1', role: 'assistant', createdAt: clock, content: 'Inspecting failing test' }]
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].lastActivityAt, clock)
+
+  // +3.5m later (8m since reconcilingSince, 3.5m since last message) -> new runProgress item keeps observing.
+  clock += 3.5 * minute
+  progressItems = [{ id: 'p1', role: 'assistant', createdAt: clock, content: 'Running npm test' }]
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].lastActivityAt, clock)
+
+  // +4m later (12m since reconcilingSince) -> run.preview text updates activity clock.
+  clock += 4 * minute
+  runResp = { runId: 'run-obs', status: 'reconciling', preview: { text: 'Applying fix...' } }
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].lastActivityAt, clock)
+
+  // +1m later -> total runtime is now 15m (startedAt was now - 2m, elapsed = 15m) -> 15m stall warning still fires!
+  clock += minute
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(rt.publicSnapshot().health.stalledSlots.length, 1)
+  assert.equal(rt.publicSnapshot().health.status, 'warning')
+  assert.match(main.formatBadgePayload(saved.state, config, clock).summary, /槽位超时/)
+
+  // Transient read errors at +2m must NOT falsely count as new activity or reset lastActivityAt.
+  const prevLastActivity = saved.state.slots[0].lastActivityAt
+  clock += 2 * minute
+  failReads = true
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].lastActivityAt, prevLastActivity)
+  assert.equal(saved.state.slots[0].needsReview, false)
+
+  // +2m later (5m continuous quiet since preview update) -> escalates to needsReview, never auto-releases slot.
+  failReads = false
+  clock += 2 * minute
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, true)
+  assert.equal(rt.publicSnapshot().health.status, 'error')
+  assert.deepEqual(rt.publicSnapshot().health.uncertainSlots, ['slot-1'])
+  assert.match(main.formatBadgePayload(saved.state, config, clock).summary, /需人工核实/)
+
+  // Task metadata lastActivityAt advance clears needsReview back to observation.
+  clock += minute
+  taskMeta = { taskId: 'task-obs', status: 'active', lastActivityAt: clock, revision: 2 }
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].lastActivityAt, clock)
+
+  // Recovering to running clears reconciling observation clocks completely.
+  clock += minute
+  runResp = { runId: 'run-obs', status: 'running' }
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].reconcilingSince, null)
+  assert.equal(saved.state.slots[0].lastActivityAt, null)
+  assert.equal(saved.state.slots[0].activitySignature, null)
+})
+
+test('reconciling observation clock survives restart and escalates after 5m inactivity', async t => {
+  const sha = 'f'.repeat(40)
+  let clock = now
+  const tasks = {
+    getRun: async () => ({ runId: 'run-persist', status: 'reconciling' }),
+    readMessages: async () => ({ items: [{ id: 'u1', role: 'user', createdAt: now - minute, content: 'Fix PR #1' }], nextCursor: null })
+  }
+  const first = runtime(t, {
+    clock: () => clock,
+    state: {
+      lastScanAt: now,
+      slots: [{
+        id: 'slot-1', pr: 1, status: 'running', taskId: 'task-persist', runId: 'run-persist',
+        slotPath: '/slots/slot-1', expectedHeadSha: sha, prFingerprint: 'abc',
+        startedAt: now - minute
+      }]
+    },
+    tasks
+  })
+  await first.rt.load()
+  assert.equal(first.saved.state.slots[0].needsReview, false)
+  assert.equal(first.saved.state.slots[0].reconcilingSince, clock)
+  assert.ok(first.saved.state.slots[0].activitySignature)
+
+  // Simulate restart 5 minutes later with no new messages -> escalates immediately without resetting timer.
+  clock += main.RECONCILING_REVIEW_GRACE_MS
+  const reboot = runtime(t, {
+    clock: () => clock,
+    state: structuredClone(first.saved.state),
+    tasks
+  })
+  await reboot.rt.load()
+  assert.equal(reboot.saved.state.slots[0].status, 'running')
+  assert.equal(reboot.saved.state.slots[0].needsReview, true)
+  assert.equal(reboot.rt.publicSnapshot().health.status, 'error')
+  assert.deepEqual(reboot.rt.publicSnapshot().health.uncertainSlots, ['slot-1'])
 })
