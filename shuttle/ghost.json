@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.17",
+  "version": "0.2.18",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -177,5 +177,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.17：设置页「PR 作者」输入框改用通用的 GitHub 用户名提示，中英文界面均不再显示示例账号。"
+  "releaseNotes": "0.2.18：修复大队列超出 KV 容量后槽位卡在准备中、看板未报错和巡检未收到回复的问题。保存时按配置和状态总字节数压缩历史与队列快照，优先保留运行任务和防抖信息。准备失败自动回滚，超过 10 分钟且没有任务记录的准备槽位自动回收，已派发任务继续占用原槽位。无需新增权限或重新配置。"
 }

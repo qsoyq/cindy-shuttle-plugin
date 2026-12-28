@@ -178,11 +178,13 @@ function emptySlot(id) {
 }
 
 const KV_STATE_BUDGET_BYTES = 54000
+const KV_PAYLOAD_BUDGET_BYTES = 56000
+const PREPARING_TIMEOUT_MS = 10 * 60 * 1000 // worker maxTotalMs is 7 minutes
 
 function utf8ByteLength(str) {
   if (typeof TextEncoder === 'function') return new TextEncoder().encode(str).length
   if (typeof Buffer !== 'undefined') return Buffer.byteLength(str, 'utf8')
-  return String(str).length * 2
+  return String(str).length * 3
 }
 
 function defaultBatch() {
@@ -275,41 +277,69 @@ function compactItemForKv(it, minimal = false) {
   return base
 }
 
-function compactStateForKv(state, budgetBytes = KV_STATE_BUDGET_BYTES) {
-  const rawItems = Array.isArray(state.items) ? state.items.slice(0, 100) : []
-  let items = rawItems.map(it => compactItemForKv(it, false))
-  let collisions = Array.isArray(state.collisions)
-    ? state.collisions.slice(0, 20).map(c => ({ path: String(c.path || '').slice(0, 160), prs: (c.prs || []).slice(0, 12) }))
-    : []
-  const rawCps = state.watchtowerCheckpoints && typeof state.watchtowerCheckpoints === 'object'
-    ? Object.entries(state.watchtowerCheckpoints)
-        .filter(([, v]) => v && typeof v === 'object')
-        .sort((a, b) => Number(b[1].lastAllowedAt || 0) - Number(a[1].lastAllowedAt || 0))
-        .slice(0, 16)
-    : []
-  const watchtowerCheckpoints = Object.fromEntries(rawCps)
-  let out = { ...state, items, collisions, watchtowerCheckpoints }
-  if (utf8ByteLength(JSON.stringify(out)) <= budgetBytes) return out
+function compactStateForKv(state, budgetBytes = KV_STATE_BUDGET_BYTES, now = Date.now()) {
+  const active = new Set((state.slots || []).filter(s => s.status !== 'idle').map(s => Number(s.pr)))
+  const rawItems = Array.isArray(state.items) ? state.items : []
+  const open = new Set(rawItems.map(it => Number(it.number)))
+  const timestamp = rec => Number(rec.finishedAt || rec.at || 0)
+  const history = Object.entries(state.dispatchedPrs || {})
+    .filter(([key, rec]) => rec && (active.has(+key) || open.has(+key) || now - timestamp(rec) < MAX_DEBOUNCE_HOURS * 3600000))
+    .sort(([a, x], [b, y]) => Number(active.has(+b)) - Number(active.has(+a)) ||
+      Number(open.has(+b)) - Number(open.has(+a)) || timestamp(y) - timestamp(x))
+  const out = {
+    ...state,
+    dispatchedPrs: Object.fromEntries(history),
+    recentRuns: (state.recentRuns || []).slice(0, 20),
+    items: rawItems.slice(0, 100).map(it => compactItemForKv(it)),
+    collisions: (state.collisions || []).slice(0, 20).map(c => ({
+      path: String(c.path || '').slice(0, 160), prs: (c.prs || []).slice(0, 12)
+    })),
+    watchtowerCheckpoints: Object.fromEntries(Object.entries(state.watchtowerCheckpoints || {})
+      .filter(([, v]) => v && typeof v === 'object')
+      .sort((a, b) => Number(b[1].lastAllowedAt || 0) - Number(a[1].lastAllowedAt || 0))
+      .slice(0, 16))
+  }
+  const bytes = value => utf8ByteLength(JSON.stringify(value))
+  if (rawItems.length <= 100 && bytes(out) <= budgetBytes) return out
 
-  // Stage 1: slim low-priority buckets (waiting_human / excluded) first.
-  items = rawItems.map(it => compactItemForKv(it, it.bucket === 'waiting_human' || it.bucket === 'excluded'))
-  collisions = collisions.slice(0, 10)
-  out = { ...state, items, collisions }
-  if (utf8ByteLength(JSON.stringify(out)) <= budgetBytes) return out
-
-  // Stage 2: slim all items and drop oldest waiting_human/excluded entries until under budget.
-  const highPriority = rawItems.filter(it => it.bucket !== 'waiting_human' && it.bucket !== 'excluded').map(it => compactItemForKv(it, true))
-  const lowPriority = rawItems.filter(it => it.bucket === 'waiting_human' || it.bucket === 'excluded').map(it => compactItemForKv(it, true))
-  const kept = [...highPriority]
-  out = { ...state, items: kept, collisions: collisions.slice(0, 5) }
-  for (const it of lowPriority) {
-    kept.push(it)
-    if (utf8ByteLength(JSON.stringify(out)) > budgetBytes) {
-      kept.pop()
-      break
+  // Keep the live queue intact. On disk reserve room for slot ownership and debounce first.
+  out.items = []
+  out.collisions = []
+  out.recentRuns = out.recentRuns.slice(0, 5).map(run => ({ ...run, summary: String(run.summary || '').slice(0, 80) }))
+  if (bytes(out) > budgetBytes) {
+    out.recentRuns = []
+    out.watchtowerCheckpoints = {}
+    out.dispatchedPrs = {}
+    let remaining = budgetBytes - bytes(out)
+    for (const [key, rec] of history) {
+      const { taskId, runId, ...cooldown } = rec
+      const record = active.has(+key) ? rec : cooldown
+      const cost = bytes({ [key]: record }) - 1
+      if (cost > remaining && !active.has(+key)) continue
+      out.dispatchedPrs[key] = record
+      remaining -= cost
     }
   }
+  let remaining = budgetBytes - bytes(out)
+  if (remaining < 0) {
+    throw Object.assign(new Error('KV budget exceeded by configuration or protected state'), { code: 'KV_SAVE_FAILED' })
+  }
+  const priority = it => active.has(+it.number) ? 0 : it.bucket === 'actionable' ? 1
+    : ['excluded', 'waiting_human'].includes(it.bucket) ? 3 : 2
+  for (const it of [...rawItems].sort((a, b) => priority(a) - priority(b)).slice(0, 100)) {
+    const item = compactItemForKv(it, true)
+    const cost = bytes(item) + (out.items.length ? 1 : 0)
+    if (cost > remaining) continue
+    out.items.push(item)
+    remaining -= cost
+  }
   return out
+}
+
+function kvSnapshot(config, state, now) {
+  const overhead = utf8ByteLength(JSON.stringify({ config, state: null })) - 4
+  const budget = Math.min(KV_STATE_BUDGET_BYTES, KV_PAYLOAD_BUDGET_BYTES - overhead)
+  return compactStateForKv(state, budget, now)
 }
 
 function applyControlAction(config, state, { action, pr, reason = '' }, now = Date.now()) {
@@ -819,9 +849,10 @@ function createKvStore(host, fetchImpl) {
         const st = await host.kv.get('state')
         return { config: cfg || null, state: st || null }
       },
-      async writeAll(config, state) {
+      async writeAll(config, state, now) {
+        const snapshot = kvSnapshot(config, state, now)
+        await host.kv.set('state', snapshot)
         await host.kv.set('config', config)
-        await host.kv.set('state', compactStateForKv(state))
       }
     }
   }
@@ -835,9 +866,9 @@ function createKvStore(host, fetchImpl) {
       if (!data || typeof data !== 'object') return { config: null, state: null }
       return { config: data.config || null, state: data.state || null }
     },
-    async writeAll(config, state) {
+    async writeAll(config, state, now) {
       if (!doFetch) return
-      const payload = JSON.stringify({ config, state: compactStateForKv(state) })
+      const payload = JSON.stringify({ config, state: kvSnapshot(config, state, now) })
       const res = await doFetch('/kv', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -858,6 +889,7 @@ function createRuntime(host, options = {}) {
   let timer = null
   let slotWatchTimer = null
   let watchInFlight = false
+  let retrySlotSave = false
   let dispatchLockChain = Promise.resolve()
   const slotWatchMs = Math.max(100, Number(options.slotWatchMs || SLOT_WATCH_MS))
 
@@ -898,6 +930,22 @@ function createRuntime(host, options = {}) {
     await sendHost({ type: 'notify', text: clean, tone })
   }
 
+  function recoverPreparations() {
+    const now = nowFn()
+    let changed = false
+    for (const slot of state.slots) {
+      if (slot.status !== 'preparing' || slot.taskId || slot.runId) continue
+      const start = Number(slot.updatedAt || slot.startedAt || 0)
+      if (start && now - start < PREPARING_TIMEOUT_MS) continue
+      const message = slot.id + ' preparation timed out for PR #' + slot.pr
+      Object.assign(slot, { status: 'idle', pr: null, startedAt: null, updatedAt: now,
+        lastOutcome: 'prepare_timeout', lastSummary: message })
+      state.lastError = message
+      changed = true
+    }
+    return changed
+  }
+
   async function load() {
     if (loaded) return
     try {
@@ -911,6 +959,7 @@ function createRuntime(host, options = {}) {
     state.batch = { ...defaultBatch(), ...(state.batch || {}) }
     state.recentRuns = Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 20) : []
     loaded = true
+    if (recoverPreparations()) await persist().catch(() => {}) // persist reports failures on the badge
     await updateBadge()
     if (options.enableTimer !== false) {
       rescheduleTimer()
@@ -920,7 +969,14 @@ function createRuntime(host, options = {}) {
 
   async function persist() {
     state.slots = ensureSlots(state.slots, config.slotCount)
-    await kvStore.writeAll(config, state)
+    try {
+      await kvStore.writeAll(config, state, nowFn())
+      retrySlotSave = false
+    } catch (err) {
+      state.lastError = ('KV_SAVE_FAILED: ' + (err?.message || String(err))).slice(0, 300)
+      await updateBadge()
+      throw err
+    }
     await updateBadge()
     if (bc) bc.postMessage({ type: 'state', state: publicSnapshot('all') })
   }
@@ -1002,9 +1058,12 @@ function createRuntime(host, options = {}) {
   }
 
   async function reconcileActiveSlotsCore(callId) {
-    if (!host || !host.tasks || typeof host.tasks.getRun !== 'function') return []
+    let changed = recoverPreparations()
+    if (typeof host?.tasks?.getRun !== 'function') {
+      if (changed) await persist()
+      return []
+    }
     const completed = []
-    let changed = false
 
     for (const slot of state.slots) {
       if (slot.status !== 'running' || !slot.runId) continue
@@ -1390,41 +1449,40 @@ function createRuntime(host, options = {}) {
       state.slots = state.slots.map(s => (s.id === slotId ? { ...s, ...patch } : s))
     }
 
-    setSlot({ status: 'preparing', pr: target.number, updatedAt: now })
-    await persist()
-
-    const prep = await callWorker('shuttle/prepare-slot', {
-      repoPath: config.repoPath,
-      worktreeRoot: effectiveWorktreeRoot,
-      slotId,
-      previousPr: slotLastPr,
-      targetPr: target.number,
-      targetSha: target.headRefOid,
-      repo,
-      headRepository: target.headRepository || null,
-      installCommand: config.installCommand || null
-    }, { callId, timeoutMs: 120000, maxTotalMs: 420000 })
-
-    if (!prep || !prep.ok || !prep.result?.ok) {
-      const errMsg = prep?.message || prep?.result?.message || 'prepare-slot failed'
-      setSlot({ status: 'idle', pr: null, lastOutcome: 'prepare_failed', lastSummary: errMsg, updatedAt: nowFn() })
-      await persist()
-      return { ok: false, errorCode: prep?.errorCode || 'PREPARE_SLOT_FAILED', message: errMsg }
-    }
-
-    const prepData = prep.result
-    const prompt = buildFixPrompt({
-      pr: target,
-      repo,
-      slot: { id: slotId, slotPath: prepData.slotPath, branch: prepData.branch },
-      allowPush: effectiveAllowPush,
-      pushRemote: prepData.pushRemote || 'origin',
-      policyPrompt: config.policyPrompt,
-      notifyInstruction: config.notifyInstruction
-    })
-
-    const reqSuffix = `${target.number}-${target.headRefOid.slice(0, 8)}-${now}`
+    let preparing = true
     try {
+      setSlot({ status: 'preparing', pr: target.number, taskId: null, runId: null, startedAt: now, updatedAt: now })
+      await persist()
+
+      const prep = await callWorker('shuttle/prepare-slot', {
+        repoPath: config.repoPath,
+        worktreeRoot: effectiveWorktreeRoot,
+        slotId,
+        previousPr: slotLastPr,
+        targetPr: target.number,
+        targetSha: target.headRefOid,
+        repo,
+        headRepository: target.headRepository || null,
+        installCommand: config.installCommand || null
+      }, { callId, timeoutMs: 120000, maxTotalMs: 420000 })
+
+      if (!prep || !prep.ok || !prep.result?.ok) {
+        throw Object.assign(new Error(prep?.message || prep?.result?.message || 'prepare-slot failed'),
+          { code: prep?.errorCode || 'PREPARE_SLOT_FAILED' })
+      }
+      preparing = false
+      const prepData = prep.result
+      const prompt = buildFixPrompt({
+        pr: target,
+        repo,
+        slot: { id: slotId, slotPath: prepData.slotPath, branch: prepData.branch },
+        allowPush: effectiveAllowPush,
+        pushRemote: prepData.pushRemote || 'origin',
+        policyPrompt: config.policyPrompt,
+        notifyInstruction: config.notifyInstruction
+      })
+
+      const reqSuffix = `${target.number}-${target.headRefOid.slice(0, 8)}-${now}`
       const effectiveSessionMode = VALID_SESSION_MODES.has(config.sessionMode) ? config.sessionMode : DEFAULT_SESSION_MODE
       const wantHidden = effectiveSessionMode === 'unattended'
       const createArgs = {
@@ -1496,12 +1554,20 @@ function createRuntime(host, options = {}) {
         ok: null,
         failureCount: carriedFailures
       }
-      await persist()
+      // Sending is irreversible. A failed save must never release this live task.
+      let warning
+      try {
+        await persist()
+      } catch {
+        retrySlotSave = true
+        warning = state.lastError
+      }
       ensureSlotWatchTimer()
 
       return {
         ok: true,
         dispatched: true,
+        ...(warning ? { warning } : {}),
         pr: target.number,
         slotId,
         slotPath: prepData.slotPath,
@@ -1518,13 +1584,15 @@ function createRuntime(host, options = {}) {
         batch: state.batch
       }
     } catch (err) {
-      const errMsg = err?.message || String(err)
-      setSlot({ status: 'idle', pr: null, lastOutcome: 'dispatch_failed', lastSummary: errMsg, updatedAt: nowFn() })
+      const errMsg = String(err?.message || err)
+      if (!state.lastError?.startsWith('KV_SAVE_FAILED:')) state.lastError = String(errMsg).slice(0, 300)
+      setSlot({ status: 'idle', pr: null, startedAt: null, lastOutcome: preparing ? 'prepare_failed' : 'dispatch_failed',
+        lastSummary: errMsg.slice(0, 300), updatedAt: nowFn() })
       if (state.batch && state.batch.active && countActiveSlots() === 0) {
         state.batch.active = false
         state.batch.finishedAt = nowFn()
       }
-      await persist()
+      await persist().catch(() => {}) // keep the original failure and the in-memory rollback
       ensureSlotWatchTimer()
       return { ok: false, errorCode: err?.code || 'DISPATCH_FAILED', message: errMsg }
     }
@@ -1596,7 +1664,7 @@ function createRuntime(host, options = {}) {
 
     const first = await dispatchSingleSlot({ requestedPr, dryRun, effectiveAllowPush, force, callId, now })
     if (!first || !first.ok || !first.dispatched || dryRun || (requestedPr !== null && requestedPr !== undefined)) {
-      if (startedNewBatch && (!first || !first.ok || !first.dispatched) && countActiveSlots() === 0) {
+      if (startedNewBatch && state.batch.active && (!first || !first.ok || !first.dispatched) && countActiveSlots() === 0) {
         state.batch.active = false
         state.batch.finishedAt = nowFn()
         await persist()
@@ -1632,6 +1700,7 @@ function createRuntime(host, options = {}) {
   async function watchTickCore() {
     await load()
     const reconciled = await reconcileActiveSlotsCore()
+    if (retrySlotSave) await persist()
     let advanced = null
     let advancedList = []
     const batchActive = Boolean(state.batch && state.batch.active)
@@ -1669,8 +1738,15 @@ function createRuntime(host, options = {}) {
     }
   }
 
+  async function reportBackgroundError(err) {
+    if (!state.lastError?.startsWith('KV_SAVE_FAILED:')) {
+      state.lastError = String(err?.message || err).slice(0, 300)
+    }
+    await updateBadge()
+  }
+
   function ensureSlotWatchTimer() {
-    const needsWatch = state.slots.some(s => s.status === 'running') || Boolean(state.batch && state.batch.active)
+    const needsWatch = countActiveSlots() > 0 || Boolean(state.batch && state.batch.active)
     if (!needsWatch || options.enableTimer === false) {
       if (slotWatchTimer) {
         clearInterval(slotWatchTimer)
@@ -1679,7 +1755,7 @@ function createRuntime(host, options = {}) {
       return
     }
     if (!slotWatchTimer) {
-      slotWatchTimer = setInterval(() => { void watchTick() }, slotWatchMs)
+      slotWatchTimer = setInterval(() => { void watchTick().catch(reportBackgroundError) }, slotWatchMs)
       if (slotWatchTimer && typeof slotWatchTimer.unref === 'function') slotWatchTimer.unref()
     }
   }
@@ -1696,7 +1772,7 @@ function createRuntime(host, options = {}) {
           allowPush: state.batch?.active ? Boolean(state.batch.allowPush) : Boolean(config.allowPush)
         }))
       }
-    } catch {}
+    } catch (err) { await reportBackgroundError(err) }
   }
 
   function rescheduleTimer() {
@@ -1880,14 +1956,24 @@ function createRuntime(host, options = {}) {
 
   async function handleSchedulePreRun(hookData = {}) {
     await load()
-    await reconcileActiveSlots()
+    // A control point must not wait behind a multi-minute worktree preparation.
+    if (!state.slots.some(s => s.status === 'preparing')) {
+      try { await reconcileActiveSlots() } catch (err) {
+        return { action: 'allow', reason: state.lastError || String(err) }
+      }
+    }
     const verdict = evaluateSchedulePreRun(state, config, hookData, nowFn())
     if (verdict.action === 'allow') {
       if (!state.watchtowerCheckpoints || typeof state.watchtowerCheckpoints !== 'object') {
         state.watchtowerCheckpoints = {}
       }
+      const previous = state.watchtowerCheckpoints[verdict.scheduleKey]
       state.watchtowerCheckpoints[verdict.scheduleKey] = verdict.checkpoint
-      await persist()
+      try { await persist() } catch {
+        if (previous) state.watchtowerCheckpoints[verdict.scheduleKey] = previous
+        else delete state.watchtowerCheckpoints[verdict.scheduleKey]
+        return { action: 'allow', reason: state.lastError || verdict.reason }
+      }
     } else {
       await updateBadge()
     }
