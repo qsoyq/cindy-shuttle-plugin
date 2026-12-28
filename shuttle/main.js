@@ -236,6 +236,10 @@ function ensureSlots(slots, count) {
     const prev = existing.find(s => s && s.id === id)
     out.push(prev ? { ...emptySlot(id), ...prev, id } : emptySlot(id))
   }
+  // A configuration change must never drop an occupied second slot.
+  for (const slot of existing) {
+    if (slot?.id === 'slot-2' && count < 2 && slot.status !== 'idle') out.push(slot)
+  }
   return out
 }
 
@@ -290,6 +294,10 @@ function compactStateForKv(state, budgetBytes = KV_STATE_BUDGET_BYTES, now = Dat
     ...state,
     dispatchedPrs: Object.fromEntries(history),
     recentRuns: (state.recentRuns || []).slice(0, 20),
+    queueClocks: state.queueClocks && {
+      ...state.queueClocks,
+      since: Object.fromEntries(Object.entries(state.queueClocks.since).sort((a, b) => a[1] - b[1]).slice(0, 100))
+    },
     items: rawItems.slice(0, 100).map(it => compactItemForKv(it)),
     collisions: (state.collisions || []).slice(0, 20).map(c => ({
       path: String(c.path || '').slice(0, 160), prs: (c.prs || []).slice(0, 12)
@@ -537,7 +545,7 @@ function selectNextActionablePr(state, config, now = Date.now(), { force = false
   return eligible[0]
 }
 
-function summarizeActionableQueue(state, config, now = Date.now(), { allowPush } = {}) {
+function summarizeActionableQueue(state, config, now = Date.now(), { allowPush, onEligible } = {}) {
   const effectiveAllowPush = typeof allowPush === 'boolean'
     ? allowPush
     : (state?.batch?.active ? Boolean(state.batch.allowPush) : Boolean(config?.allowPush))
@@ -578,6 +586,7 @@ function summarizeActionableQueue(state, config, now = Date.now(), { allowPush }
       debounced++
       continue
     }
+    onEligible?.(num)
     eligible++
   }
 
@@ -588,6 +597,62 @@ function summarizeActionableQueue(state, config, now = Date.now(), { allowPush }
     eligible,
     debounced,
     suppressed
+  }
+}
+
+const MINUTE = 60000
+const DISPATCH_RETRY_MINUTES = [1, 2, 5, 10, 15]
+
+// Only count observed, continuous eligibility under an active dispatch policy.
+function queueClocks(state, config, now) {
+  const scope = JSON.stringify([config.repo, state.lastRepo, state.lastAuthor])
+  const prev = state.queueClocks?.scope === scope ? state.queueClocks : {}
+  const since = {}
+  const enabled = (config.autoDispatch || state.batch?.active) && !getMissingDispatchRequirements(config).length
+  const q = summarizeActionableQueue(state, config, now, {
+    onEligible(number) {
+      if (enabled) since[number] = Math.min(now, prev.since?.[number] ?? now)
+    }
+  })
+  const backlog = enabled && q.eligible > 0
+  return {
+    scope, since,
+    backlogAt: backlog ? Math.min(now, prev.backlogAt ?? now) : null,
+    idleAt: backlog && !q.running ? Math.min(now, prev.idleAt ?? now) : null
+  }
+}
+
+function queueHealth(state, config, now) {
+  const { since, backlogAt, idleAt } = queueClocks(state, config, now)
+  const lastCompletedAt = state.lastCompletedAt === undefined
+    ? state.recentRuns?.[0]?.finishedAt ?? null : state.lastCompletedAt
+  const lastDispatchAt = state.lastDispatchAt === undefined
+    ? Math.max(0, ...Object.values(state.dispatchedPrs || {}).map(r => r?.at || 0)) : state.lastDispatchAt
+  const dispatchIdleMs = idleAt == null ? 0 : now - idleAt
+  const noCompletionMs = backlogAt == null ? 0 : Math.max(0, now - Math.max(backlogAt, lastCompletedAt || 0))
+  const starvedPrs = []
+  let oldestEligibleAgeMs = 0
+  for (const [number, start] of Object.entries(since)) {
+    const ageMs = now - start
+    oldestEligibleAgeMs = Math.max(oldestEligibleAgeMs, ageMs)
+    if (ageMs >= 90 * MINUTE && lastCompletedAt > start) starvedPrs.push(Number(number))
+  }
+  const uncertainSlots = (state.slots || []).filter(s => s.status !== 'idle' && s.needsReview).map(s => s.id)
+  const failures = state.dispatchFailures || 0
+  const scanRegressed = Boolean(state.lastScanAt && state.lastScanAt < state.scanHighWater)
+  const alerts = []
+  if (uncertainSlots.length) alerts.push(uncertainSlots.join(', ') + ' 需人工核实')
+  if (scanRegressed) alerts.push('扫描时间倒退')
+  if (failures) alerts.push('派发失败 ' + failures + ' 次')
+  if (dispatchIdleMs >= 30 * MINUTE) alerts.push('派发停摆')
+  if (noCompletionMs >= 45 * MINUTE) alerts.push(noCompletionMs >= 90 * MINUTE ? '队列严重停摆' : '队列停摆')
+  if (starvedPrs.length) alerts.push('长期待派发 #' + starvedPrs.slice(0, 5).join('、#'))
+  return {
+    lastDispatchAt: lastDispatchAt || null, lastCompletedAt, oldestEligibleAgeMs, starvedPrs,
+    dispatchIdleMs, noCompletionMs, dispatchStalled: dispatchIdleMs >= 30 * MINUTE,
+    queueStalled: noCompletionMs >= 45 * MINUTE, queueCritical: noCompletionMs >= 90 * MINUTE,
+    scanRegressed, uncertainSlots, dispatchFailures: failures, nextRetryAt: state.nextRetryAt || null,
+    alert: alerts.join(' · ')
   }
 }
 
@@ -611,10 +676,13 @@ function summarizeHealth(state, config, now = Date.now()) {
   const consecutiveScanFailures = Number(state?.consecutiveScanFailures || 0)
   const lastError = typeof state?.lastError === 'string' && state.lastError.trim() ? state.lastError.trim() : null
   let status = 'ok'
-  if (lastError || consecutiveScanFailures > 0 || scanStale) status = 'error'
-  else if (stalledSlots.length > 0) status = 'warning'
+  const queue = queueHealth(state, config, now)
+  if (queue.queueCritical || queue.scanRegressed || queue.uncertainSlots.length ||
+      lastError || consecutiveScanFailures > 0 || scanStale) status = 'error'
+  else if (queue.alert || stalledSlots.length > 0) status = 'warning'
 
   return {
+    ...queue,
     status,
     scanAgeMs,
     staleThresholdMs,
@@ -628,6 +696,7 @@ function summarizeHealth(state, config, now = Date.now()) {
 function formatBadgePayload(state, config, now = Date.now()) {
   const q = summarizeActionableQueue(state, config, now)
   const health = summarizeHealth(state, config, now)
+  if (health.alert) return { type: 'badge', unread: true, summary: '⚠️ ' + health.alert.slice(0, 80) }
   if (health.lastError) {
     const summary = q.running > 0 ? `⚠️ 扫描异常 · 运行中 ${q.running}` : '⚠️ 扫描异常（点开查看）'
     return { type: 'badge', unread: true, summary }
@@ -680,6 +749,7 @@ function evaluateSchedulePreRun(state, config, hookData = {}, now = Date.now()) 
   if (!prev || !Number(prev.lastAllowedAt)) {
     return allow('首次巡检打卡')
   }
+  if (health.alert) return allow(health.alert)
   if (health.lastError) {
     return allow(`检测到扫描异常：${health.lastError.slice(0, 120)}`)
   }
@@ -861,9 +931,10 @@ function createKvStore(host, fetchImpl) {
     async readAll() {
       if (!doFetch) return { config: null, state: null }
       const res = await doFetch('/kv')
-      if (!res || !res.ok) return { config: null, state: null }
+      if (res?.status === 404) return { config: null, state: null }
+      if (!res || !res.ok) throw new Error('KV_READ_FAILED')
       const data = await res.json()
-      if (!data || typeof data !== 'object') return { config: null, state: null }
+      if (!data || typeof data !== 'object') throw new Error('KV_READ_FAILED')
       return { config: data.config || null, state: data.state || null }
     },
     async writeAll(config, state, now) {
@@ -930,36 +1001,66 @@ function createRuntime(host, options = {}) {
     await sendHost({ type: 'notify', text: clean, tone })
   }
 
-  function recoverPreparations() {
+  async function recoverPreparations(callId) {
     const now = nowFn()
     let changed = false
     for (const slot of state.slots) {
-      if (slot.status !== 'preparing' || slot.taskId || slot.runId) continue
+      if (slot.status !== 'preparing') continue
+      if (slot.runId) {
+        slot.status = 'running'
+        changed = true
+        continue
+      }
       const start = Number(slot.updatedAt || slot.startedAt || 0)
-      if (start && now - start < PREPARING_TIMEOUT_MS) continue
+      const taskPossible = slot.taskId || slot.creatingTask
+      if (!taskPossible && start && now - start < PREPARING_TIMEOUT_MS) continue
+      let ended = false
+      if (!taskPossible && slot.preparationId && slot.preparationRoot) {
+        try {
+          const res = await callWorker('shuttle/preparation-ended', {
+            worktreeRoot: slot.preparationRoot, slotId: slot.id, preparationId: slot.preparationId
+          }, { callId, timeoutMs: 5000 })
+          ended = res?.ok && res.result?.ended === true
+        } catch {}
+      }
+      if (!ended) {
+        if (!slot.needsReview) {
+          slot.needsReview = true
+          changed = true
+        }
+        continue
+      }
       const message = slot.id + ' preparation timed out for PR #' + slot.pr
       Object.assign(slot, { status: 'idle', pr: null, startedAt: null, updatedAt: now,
-        lastOutcome: 'prepare_timeout', lastSummary: message })
-      state.lastError = message
+        needsReview: false, lastOutcome: 'prepare_timeout', lastSummary: message })
       changed = true
     }
     return changed
   }
 
+  let loading
   async function load() {
     if (loaded) return
-    try {
-      const saved = await kvStore.readAll()
-      if (saved.config) config = normalizeConfig(saved.config)
-      if (saved.state && typeof saved.state === 'object') {
-        state = { ...defaultState(), ...saved.state }
-      }
-    } catch {}
+    if (!loading) loading = initialize().catch(async err => {
+      state.lastError ||= 'KV_READ_FAILED: ' + String(err?.message || err).slice(0, 250)
+      await updateBadge()
+      throw err
+    }).finally(() => { loading = null })
+    return loading
+  }
+
+  async function initialize() {
+    const saved = await kvStore.readAll()
+    if (saved.config) config = normalizeConfig(saved.config)
+    if (saved.state && typeof saved.state === 'object') {
+      state = { ...defaultState(), ...saved.state }
+    }
     state.slots = ensureSlots(state.slots, config.slotCount)
     state.batch = { ...defaultBatch(), ...(state.batch || {}) }
     state.recentRuns = Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 20) : []
+    state.queueClocks = queueClocks(state, config, nowFn())
+    await reconcileActiveSlotsCore()
     loaded = true
-    if (recoverPreparations()) await persist().catch(() => {}) // persist reports failures on the badge
     await updateBadge()
     if (options.enableTimer !== false) {
       rescheduleTimer()
@@ -967,12 +1068,17 @@ function createRuntime(host, options = {}) {
     }
   }
 
+  let writes = Promise.resolve()
   async function persist() {
-    state.slots = ensureSlots(state.slots, config.slotCount)
+    state.queueClocks = queueClocks(state, config, nowFn())
+    const save = () => kvStore.writeAll(config, state, nowFn())
+    const pending = writes.then(save, save)
+    writes = pending.catch(() => {})
     try {
-      await kvStore.writeAll(config, state, nowFn())
+      await pending
       retrySlotSave = false
     } catch (err) {
+      retrySlotSave = true
       state.lastError = ('KV_SAVE_FAILED: ' + (err?.message || String(err))).slice(0, 300)
       await updateBadge()
       throw err
@@ -1058,7 +1164,13 @@ function createRuntime(host, options = {}) {
   }
 
   async function reconcileActiveSlotsCore(callId) {
-    let changed = recoverPreparations()
+    let changed = await recoverPreparations(callId)
+    if (changed) state.slots = ensureSlots(state.slots, config.slotCount)
+    for (const slot of state.slots) {
+      if (slot.status === 'running' && (!slot.runId || !host?.tasks?.getRun) && !slot.needsReview) {
+        slot.needsReview = true
+      }
+    }
     if (typeof host?.tasks?.getRun !== 'function') {
       if (changed) await persist()
       return []
@@ -1070,10 +1182,14 @@ function createRuntime(host, options = {}) {
       let run
       try {
         run = await host.tasks.getRun({ runId: slot.runId })
-      } catch {
-        continue
-      }
+      } catch {}
       const status = String(run?.status || '').toLowerCase()
+      const unknown = !status || Boolean(run?.runId && run.runId !== slot.runId)
+      if (unknown !== Boolean(slot.needsReview)) {
+        slot.needsReview = unknown
+        changed = true
+      }
+      if (unknown) continue
       if (!TERMINAL_RUN_STATUSES.has(status)) continue
       const isOkStatus = status === 'completed' || status === 'succeeded'
 
@@ -1099,6 +1215,7 @@ function createRuntime(host, options = {}) {
       }
 
       const finishedAt = nowFn()
+      state.lastCompletedAt = finishedAt
       const finishedPr = slot.pr
       const finishedTaskId = slot.taskId
       const finishedRunId = slot.runId
@@ -1126,6 +1243,7 @@ function createRuntime(host, options = {}) {
       }
 
       slot.status = 'idle'
+      slot.creatingTask = false
       slot.lastPr = finishedPr
       slot.pr = null
       slot.taskId = null
@@ -1207,6 +1325,7 @@ function createRuntime(host, options = {}) {
     }
 
     if (changed) {
+      state.slots = ensureSlots(state.slots, config.slotCount)
       await persist()
       ensureSlotWatchTimer()
     }
@@ -1272,8 +1391,15 @@ function createRuntime(host, options = {}) {
       const prevFailures = Number(state.consecutiveScanFailures || 0)
       const hadAlert = Boolean(state.lastScanAlertAt)
       const changed = !state.lastFingerprint || data.fingerprint !== state.lastFingerprint
+      if (state.lastRepo && state.lastRepo !== (data.repo || targetRepo)) {
+        state.lastCompletedAt = null
+        state.lastDispatchAt = null
+        state.scanHighWater = null
+        state.lastScanAt = null
+      }
       state.lastRepo = data.repo || targetRepo
       state.lastAuthor = data.author || targetAuthor || ''
+      state.scanHighWater = Math.max(state.scanHighWater || 0, state.lastScanAt || 0)
       state.lastScanAt = data.scannedAt || nowFn()
       if (changed || !state.lastFingerprintAt) {
         state.lastFingerprintAt = state.lastScanAt
@@ -1450,11 +1576,16 @@ function createRuntime(host, options = {}) {
     }
 
     let preparing = true
+    let uncertain = false
+    const preparationId = [slotId, target.number, now, Math.random().toString(36).slice(2)].join('-')
     try {
-      setSlot({ status: 'preparing', pr: target.number, taskId: null, runId: null, startedAt: now, updatedAt: now })
+      setSlot({ status: 'preparing', pr: target.number, preparationId, preparationRoot: effectiveWorktreeRoot,
+        needsReview: false, creatingTask: false, taskId: null, runId: null, startedAt: now, updatedAt: now })
       await persist()
 
+      uncertain = true
       const prep = await callWorker('shuttle/prepare-slot', {
+        preparationId,
         repoPath: config.repoPath,
         worktreeRoot: effectiveWorktreeRoot,
         slotId,
@@ -1467,9 +1598,11 @@ function createRuntime(host, options = {}) {
       }, { callId, timeoutMs: 120000, maxTotalMs: 420000 })
 
       if (!prep || !prep.ok || !prep.result?.ok) {
+        uncertain = !prep?.result?.preparationEnded
         throw Object.assign(new Error(prep?.message || prep?.result?.message || 'prepare-slot failed'),
           { code: prep?.errorCode || 'PREPARE_SLOT_FAILED' })
       }
+      uncertain = false
       preparing = false
       const prepData = prep.result
       const prompt = buildFixPrompt({
@@ -1499,22 +1632,35 @@ function createRuntime(host, options = {}) {
           }
         } catch {}
       }
+      // Persist intent before either irreversible host call, even if the reply is lost.
+      setSlot({ creatingTask: true, slotPath: prepData.slotPath, branch: prepData.branch, updatedAt: nowFn() })
+      await persist()
+      uncertain = true
+      const rejected = err => ['PERMISSION_DENIED', 'UNSUPPORTED_CAPABILITY', 'INVALID_PARAMS'].includes(err?.code)
       let created
       let createdHidden = wantHidden
       try {
         created = await host.tasks.create(createArgs)
       } catch (createErr) {
-        const code = String(createErr?.code || '')
-        if (wantHidden && (code === 'PERMISSION_DENIED' || code === 'UNSUPPORTED_CAPABILITY' || code === 'INVALID_PARAMS')) {
+        if (wantHidden && rejected(createErr)) {
           const fallbackArgs = { ...createArgs, requestKey: `shuttle-create-vis-${reqSuffix}` }
           delete fallbackArgs.hidden
-          created = await host.tasks.create(fallbackArgs)
+          try {
+            created = await host.tasks.create(fallbackArgs)
+          } catch (fallbackErr) {
+            uncertain = !rejected(fallbackErr)
+            throw fallbackErr
+          }
           createdHidden = false
         } else {
+          uncertain = !rejected(createErr)
           throw createErr
         }
       }
       const taskId = created?.taskId || created?.id
+      if (!taskId) throw new Error('Missing task ID after create')
+      setSlot({ taskId, hidden: createdHidden, sessionMode: effectiveSessionMode, updatedAt: nowFn() })
+      await persist()
       const sent = await host.tasks.send({
         taskId,
         requestKey: `shuttle-send-${reqSuffix}`,
@@ -1523,7 +1669,8 @@ function createRuntime(host, options = {}) {
       })
 
       const startedAt = nowFn()
-      const runId = sent?.runId || null
+      const runId = sent?.runId
+      if (!runId) throw new Error('Missing run ID after send')
       setSlot({
         status: 'running',
         pr: target.number,
@@ -1539,6 +1686,10 @@ function createRuntime(host, options = {}) {
         startedAt,
         updatedAt: startedAt
       })
+      state.lastDispatchAt = startedAt
+      if (state.dispatchFailures && !state.consecutiveScanFailures) state.lastError = null
+      state.dispatchFailures = 0
+      state.nextRetryAt = null
       const prevRec = state.dispatchedPrs[String(target.number)]
       const carriedFailures = (prevRec && prevRec.prFingerprint === target.prFingerprint)
         ? Number(prevRec.failureCount || 0)
@@ -1586,11 +1737,16 @@ function createRuntime(host, options = {}) {
     } catch (err) {
       const errMsg = String(err?.message || err)
       if (!state.lastError?.startsWith('KV_SAVE_FAILED:')) state.lastError = String(errMsg).slice(0, 300)
-      setSlot({ status: 'idle', pr: null, startedAt: null, lastOutcome: preparing ? 'prepare_failed' : 'dispatch_failed',
-        lastSummary: errMsg.slice(0, 300), updatedAt: nowFn() })
-      if (state.batch && state.batch.active && countActiveSlots() === 0) {
-        state.batch.active = false
-        state.batch.finishedAt = nowFn()
+      state.dispatchFailures = (state.dispatchFailures || 0) + 1
+      const delay = DISPATCH_RETRY_MINUTES[Math.min(state.dispatchFailures, DISPATCH_RETRY_MINUTES.length) - 1]
+      state.nextRetryAt = nowFn() + delay * MINUTE
+      setSlot({
+        ...(uncertain ? { needsReview: true } : { status: 'idle', pr: null, startedAt: null, creatingTask: false }),
+        lastOutcome: preparing ? 'prepare_failed' : 'dispatch_failed',
+        lastSummary: errMsg.slice(0, 300), updatedAt: nowFn()
+      })
+      if (uncertain || state.dispatchFailures === 2) {
+        await notifyUser('织梭 ' + slotId + ' #' + target.number + (uncertain ? ' 状态不明，保留槽位，请人工核实' : ' 连续派发失败，已退避重试'), 'warning')
       }
       await persist().catch(() => {}) // keep the original failure and the in-memory rollback
       ensureSlotWatchTimer()
@@ -1600,6 +1756,7 @@ function createRuntime(host, options = {}) {
 
   async function fillIdleSlots({ allowPush, force = false, callId } = {}) {
     const dispatched = []
+    if (state.nextRetryAt > nowFn()) return { dispatched, lastStop: { reason: 'dispatch-backoff' } }
     let lastStop = null
     while (true) {
       const hasIdle = state.slots.some(s => s.status === 'idle')
@@ -1664,7 +1821,7 @@ function createRuntime(host, options = {}) {
 
     const first = await dispatchSingleSlot({ requestedPr, dryRun, effectiveAllowPush, force, callId, now })
     if (!first || !first.ok || !first.dispatched || dryRun || (requestedPr !== null && requestedPr !== undefined)) {
-      if (startedNewBatch && state.batch.active && (!first || !first.ok || !first.dispatched) && countActiveSlots() === 0) {
+      if (startedNewBatch && !(state.nextRetryAt > now && requestedPr == null) && state.batch.active && (!first || !first.ok || !first.dispatched) && countActiveSlots() === 0) {
         state.batch.active = false
         state.batch.finishedAt = nowFn()
         await persist()
@@ -1716,7 +1873,7 @@ function createRuntime(host, options = {}) {
       const filled = await fillIdleSlots({ allowPush: nextAllowPush })
       advancedList = filled.dispatched
       advanced = advancedList[0] || filled.lastStop || null
-      if (batchActive && advancedList.length === 0 && countActiveSlots() === 0) {
+      if (batchActive && advancedList.length === 0 && countActiveSlots() === 0 && !(state.nextRetryAt > nowFn())) {
         state.batch.active = false
         state.batch.finishedAt = nowFn()
         await persist()
@@ -1746,7 +1903,9 @@ function createRuntime(host, options = {}) {
   }
 
   function ensureSlotWatchTimer() {
-    const needsWatch = countActiveSlots() > 0 || Boolean(state.batch && state.batch.active)
+    const retryPending = config.autoDispatch && state.nextRetryAt &&
+      !getMissingDispatchRequirements(config).length && summarizeActionableQueue(state, config, nowFn()).eligible
+    const needsWatch = retrySlotSave || retryPending || countActiveSlots() > 0 || state.batch?.active
     if (!needsWatch || options.enableTimer === false) {
       if (slotWatchTimer) {
         clearInterval(slotWatchTimer)
@@ -1822,7 +1981,27 @@ function createRuntime(host, options = {}) {
         callId
       })
     }
+    if (['shuttle_control', 'shuttle_configure'].includes(name)) {
+      return withDispatchLock(() => changeSettings(name, args))
+    }
+    if (name === 'shuttle_dispatch') {
+      return await dispatchFixRound({
+        pr: args?.pr ?? null,
+        dryRun: Boolean(args?.dryRun),
+        allowPush: typeof args?.allowPush === 'boolean' ? args.allowPush : undefined,
+        force: Boolean(args?.force),
+        batchCount: args?.batchCount ?? 1,
+        callId
+      })
+    }
+    return { ok: false, errorCode: 'UNKNOWN_TOOL', message: 'Unknown tool: ' + name }
+  }
+
+  async function changeSettings(name, args) {
     if (name === 'shuttle_control') {
+      if (args?.action === 'release_slot' && state.slots.some(s => s.pr === Number(args.pr) && s.runId)) {
+        return { ok: false, errorCode: 'RUN_STILL_RESERVED', message: 'Confirm run termination before releasing this slot.' }
+      }
       const res = applyControlAction(config, state, args || {}, nowFn())
       if (!res.ok) return res
       config = res.config
@@ -1865,17 +2044,6 @@ function createRuntime(host, options = {}) {
       }
       return { ok: true, config, batch: state.batch, slots: state.slots }
     }
-    if (name === 'shuttle_dispatch') {
-      return await dispatchFixRound({
-        pr: args?.pr ?? null,
-        dryRun: Boolean(args?.dryRun),
-        allowPush: typeof args?.allowPush === 'boolean' ? args.allowPush : undefined,
-        force: Boolean(args?.force),
-        batchCount: args?.batchCount ?? 1,
-        callId
-      })
-    }
-    return { ok: false, errorCode: 'UNKNOWN_TOOL', message: `Unknown tool: ${name}` }
   }
 
   async function handleUiRequest(msg) {
@@ -1884,13 +2052,13 @@ function createRuntime(host, options = {}) {
       await reconcileActiveSlots()
       return publicSnapshot('all')
     }
-    if (msg.action === 'save-config') {
+    if (msg.action === 'save-config') return withDispatchLock(async () => {
       config = normalizeConfig(msg.payload, config)
       state.slots = ensureSlots(state.slots, config.slotCount)
       await persist()
       if (options.enableTimer !== false) rescheduleTimer()
       return publicSnapshot('all')
-    }
+    })
     if (msg.action === 'pick-model') {
       const picked = await pickModelFromHost()
       if (picked && picked.cleared) {

@@ -1205,15 +1205,18 @@ function runInstallCommandAsync(cmd, cmdArgs, cwd, label, timeoutMs = 360000, he
     }, Math.max(50, Number(heartbeatMs) || 15000))
     if (typeof heartbeat.unref === 'function') heartbeat.unref()
 
+    let timedOut = false
     const timer = setTimeout(() => {
+      timedOut = true
       try { child.kill('SIGTERM') } catch {}
       setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 3000).unref?.()
-      finish(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`))
+      // Wait for close before acknowledging that preparation is over.
     }, Math.max(1000, Number(timeoutMs) || 360000))
     if (typeof timer.unref === 'function') timer.unref()
 
     child.on('error', (err) => finish(err))
     child.on('close', (code, signal) => {
+      if (timedOut) return finish(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`))
       if (code === 0) return finish(null)
       const detail = (stderrTail || stdoutTail).trim().split(/\r?\n/).slice(-4).join(' | ')
       finish(new Error(`${label} exited with ${signal ? `signal ${signal}` : `code ${code}`}${detail ? `: ${detail}` : ''}`))
@@ -1559,9 +1562,29 @@ function handleRpc(method, params = {}) {
 }
 
 async function handleRpcAsync(method, params = {}) {
-  if (method === 'shuttle/prepare-slot') {
-    return await prepareSlotAsync(params)
+  if (method === 'shuttle/preparation-ended' || (method === 'shuttle/prepare-slot' && params.preparationId)) {
+    const { root, slotId } = resolveSlotPath(params.worktreeRoot, params.slotId)
+    const marker = path.join(root, '.shuttle-' + slotId + '.ended')
+    if (method === 'shuttle/preparation-ended') {
+      let ended = false
+      try { ended = fs.readFileSync(marker, 'utf8') === params.preparationId } catch {}
+      return { ended }
+    }
+    let result
+    try {
+      result = await prepareSlotAsync(params)
+    } catch (err) {
+      result = { ok: false, message: err.message, preparationEnded: true }
+    }
+    // A lost RPC response is not proof that the worker stopped. Keep one receipt per slot.
+    try {
+      const tmp = marker + '.' + process.pid
+      fs.writeFileSync(tmp, params.preparationId, { flag: 'wx' })
+      fs.renameSync(tmp, marker)
+    } catch {} // Missing receipt requires manual verification after a lost response.
+    return result
   }
+  if (method === 'shuttle/prepare-slot') return await prepareSlotAsync(params)
   return handleRpc(method, params)
 }
 

@@ -16,3 +16,9 @@ Designed for minimal UI interaction: configure once and inspect, configure, scan
 ## Updates via GitHub Releases
 
 Shuttle declares `githubRelease: "qsoyq/cindy-shuttle-plugin"`. After importing the `.cindy` package once in Cindy Desktop, you can check for and install newer tagged releases directly from the plugin settings page.
+
+## Queue health and recovery
+
+With automatic dispatch or an active batch and complete settings, Shuttle times continuously eligible PRs. Paused, excluded, cooling, active and waiting PRs are omitted. All slots idle for 30 minutes with eligible work triggers a dispatch warning. A backlog without completion warns at 45 minutes and becomes critical at 90. A PR waiting 90 minutes while other runs finish is listed in starvedPrs without changing dispatch order. Timers start at first observation and resume for saved queue entries.
+
+Automatic retries wait 1, 2, 5, 10 and then 15 minutes, with a notification on the second consecutive failure. Restart reconciles known runs. After 10 minutes an unclaimed preparation can be recovered only with a matching worker receipt and no evidence of task creation. If ownership is unclear, verify the task and worktree manually. Known runs require a confirmed terminal state.

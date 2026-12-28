@@ -29,7 +29,8 @@ flowchart LR
 
 - **0.1.0**：完成插件清单、最小权限声明、基础 Node 工作进程协议、随包技能、单元测试与 CI 自动打包发布流水线。
 - **0.2.0 – 0.2.1**：落地零 Token 批量 GraphQL 扫描、12 小时稳定指纹防抖、同文件兄弟 PR 碰撞检测、1–2 个复用 Worktree 热槽位池与宿主协议对齐。
-- **0.2.14（当前版本）**：
+- **0.2.19（当前版本）** 增加[队列健康检查与安全恢复](shuttle/README.zh-CN.md#队列健康检查与安全恢复)。连续派发失败时退避重试，重启时核对任务状态，保护可能仍有任务的槽位。
+- **0.2.14**：
   - **并发批处理与对话配置**：新增 `shuttle_configure`，支持 2 槽位并发续派、`batchCount: 0` 不限数量全仓批处理、白名单 `managedPrs`、自动避让外部活跃 `prTrigger` 与标题长度安全截断。
   - **智能路由与会话管理**：支持 Cindy 智能路由（`modelGroup`）透传与真实名称展示、`reasoning effort` 快捷切换、`unattended` / `debug` 双会话模式，以及通用 `holdPatterns` / `policyPrompt` 策略。
   - **指纹与防抖可靠性加固**：GraphQL 批量采样提至 `contexts(first: 100)` / `reviewThreads(first: 100)` 并支持超限按需分页补拉；指纹纳入未解决线程评论数、线程/评论最新 `updatedAt` 与描述哈希（避免引入顶层 `updatedAt` 抖动）；`dispatchedPrs` 感知 `allowPush` 切换与终态结果，区分 `baseline_wait`（2h）与异常失败（15/30/60/120m 指数退避）冷却。
