@@ -39,6 +39,9 @@
         },
         "/properties/reason": {
           "description": "Optional reason recorded with the queue control change."
+        },
+        "/properties/force": {
+          "description": "Optional: for release_slot only. Safely release a stuck slot (e.g. reconciling / needsReview) after verifying the task is idle, anchoring any unpushed local commits."
         }
       }
     },

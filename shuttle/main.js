@@ -26,7 +26,10 @@ const VALID_ACTIONS = new Set(['pause', 'resume', 'prioritize', 'exclude', 'incl
 const VALID_PERMISSION_MODES = new Set(['', 'ask', 'auto', 'bypassPermissions'])
 const VALID_SESSION_MODES = new Set(['unattended', 'debug'])
 const DEFAULT_SESSION_MODE = 'unattended'
-const TERMINAL_RUN_STATUSES = new Set(['completed', 'succeeded', 'failed', 'cancelled', 'canceled', 'error', 'stopped'])
+const TERMINAL_RUN_STATUSES = new Set(['completed', 'succeeded', 'failed', 'cancelled', 'canceled', 'interrupted', 'error', 'stopped'])
+const ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'stopping'])
+const VALID_RECEIPT_OUTCOMES = new Set(['pushed', 'verified_local', 'waiting_external', 'baseline_wait', 'no_change', 'blocked_human', 'failed', 'completed'])
+const AUTO_RECONCILE_SAFE_OUTCOMES = new Set(['pushed', 'verified_local', 'waiting_external', 'baseline_wait', 'no_change'])
 const SLOT_WATCH_MS = 15000
 
 function normalizeBatchCount(raw) {
@@ -167,6 +170,8 @@ function emptySlot(id) {
     prFingerprint: null,
     taskId: null,
     runId: null,
+    runStatus: null,
+    runError: null,
     sessionMode: null,
     hidden: false,
     lockfileHash: null,
@@ -423,14 +428,21 @@ function applyControlAction(config, state, { action, pr, reason = '' }, now = Da
     }
   } else if (action === 'release_slot') {
     nextState.slots = nextState.slots.map(s => (
-      s.pr === num
+      Number(s.pr) === num
         ? {
             ...s,
             status: 'idle',
+            creatingTask: false,
+            needsReview: false,
             lastPr: s.pr,
             pr: null,
             taskId: null,
             runId: null,
+            runStatus: null,
+            runError: null,
+            sessionMode: null,
+            hidden: false,
+            startedAt: null,
             lastOutcome: 'released_manually',
             lastSummary: cleanReason || 'Released via shuttle_control',
             updatedAt: now
@@ -889,26 +901,69 @@ function extractMessageText(msg) {
 
 function parseFixReceipt(text) {
   const raw = String(text || '')
-  const match = /```shuttle-receipt\s*([\s\S]*?)```/i.exec(raw)
-  if (match) {
+  const re = /```shuttle-receipt\s*([\s\S]*?)```/gi
+  let lastValid = null
+  let match
+  while ((match = re.exec(raw)) !== null) {
     try {
       const parsed = JSON.parse(match[1].trim())
-      if (parsed && typeof parsed === 'object') {
-        return {
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const prNum = Number(parsed.pr)
+        lastValid = {
           parsed: true,
-          outcome: String(parsed.outcome || 'completed'),
-          finalHeadSha: typeof parsed.finalHeadSha === 'string' ? parsed.finalHeadSha : '',
+          pr: Number.isInteger(prNum) && prNum >= 1 ? prNum : null,
+          expectedHeadSha: typeof parsed.expectedHeadSha === 'string' ? parsed.expectedHeadSha.trim() : '',
+          outcome: String(parsed.outcome || 'completed').trim(),
+          finalHeadSha: typeof parsed.finalHeadSha === 'string' ? parsed.finalHeadSha.trim() : '',
           summary: String(parsed.summary || '').slice(0, 300)
         }
       }
     } catch {}
   }
+  if (lastValid) return lastValid
   return {
     parsed: false,
+    pr: null,
+    expectedHeadSha: '',
     outcome: 'completed',
     finalHeadSha: '',
     summary: raw.trim().slice(-240)
   }
+}
+
+function shaMatches(actual, expected) {
+  const a = String(actual || '').trim().toLowerCase()
+  const b = String(expected || '').trim().toLowerCase()
+  if (!/^[0-9a-f]{7,40}$/.test(a) || !/^[0-9a-f]{7,40}$/.test(b)) return false
+  return a === b || a.startsWith(b) || b.startsWith(a)
+}
+
+function isVerifiedReceiptForSlot(receipt, slot) {
+  if (!receipt || receipt.parsed !== true || !slot) return false
+  if (!VALID_RECEIPT_OUTCOMES.has(receipt.outcome)) return false
+  const slotPr = Number(slot.pr)
+  if (!Number.isInteger(slotPr) || slotPr < 1 || Number(receipt.pr) !== slotPr) return false
+  if (slot.expectedHeadSha) {
+    if (!shaMatches(receipt.expectedHeadSha, slot.expectedHeadSha)) return false
+  }
+  return true
+}
+
+function parseMessageTimestamp(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+  if (typeof value === 'string' && value.trim()) {
+    const asNum = Number(value)
+    if (Number.isFinite(asNum) && asNum > 0) return asNum
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return null
+}
+
+function isTaskBusyError(err) {
+  if (!err) return false
+  if (err.code === 'TASK_BUSY' || err.errorCode === 'TASK_BUSY') return true
+  return /TASK_BUSY|still working/i.test(String(err.message || err))
 }
 
 function createKvStore(host, fetchImpl) {
@@ -1121,12 +1176,14 @@ function createRuntime(host, options = {}) {
     }
   }
 
-  async function readFinalAssistantBody(taskId, outputMessageId) {
+  async function readFinalAssistantBody(taskId, outputMessageId, { minCreatedAt = null, maxPages = 50 } = {}) {
     if (!taskId || !host || !host.tasks || typeof host.tasks.readMessages !== 'function') return ''
     let after = undefined
     let matchedText = ''
     let lastAssistantText = ''
-    for (let pageIdx = 0; pageIdx < 10; pageIdx++) {
+    const minTs = parseMessageTimestamp(minCreatedAt)
+    const pageLimit = Math.max(1, Math.min(200, Math.floor(Number(maxPages) || 50)))
+    for (let pageIdx = 0; pageIdx < pageLimit; pageIdx++) {
       const req = { taskId, limit: 50 }
       if (after) req.after = after
       const msgRes = await host.tasks.readMessages(req)
@@ -1144,6 +1201,10 @@ function createRuntime(host, options = {}) {
           if (body) matchedText = body
         }
         if (m.role === 'assistant' || m.sender === 'assistant') {
+          if (minTs !== null) {
+            const msgTs = parseMessageTimestamp(m.createdAt ?? m.timestamp)
+            if (msgTs !== null && msgTs < minTs - 5000) continue
+          }
           if (body) lastAssistantText = body
         }
       }
@@ -1185,19 +1246,136 @@ function createRuntime(host, options = {}) {
       } catch {}
       const status = String(run?.status || '').toLowerCase()
       const unknown = !status || Boolean(run?.runId && run.runId !== slot.runId)
-      if (unknown !== Boolean(slot.needsReview)) {
-        slot.needsReview = unknown
+      if (unknown) {
+        if (!slot.needsReview) {
+          slot.needsReview = true
+          changed = true
+        }
+        continue
+      }
+
+      const nextRunError = typeof run?.error === 'string' && run.error.trim()
+        ? run.error.trim().slice(0, 240)
+        : null
+      if (slot.runStatus !== status || slot.runError !== nextRunError) {
+        slot.runStatus = status
+        slot.runError = nextRunError
         changed = true
       }
-      if (unknown) continue
-      if (!TERMINAL_RUN_STATUSES.has(status)) continue
-      const isOkStatus = status === 'completed' || status === 'succeeded'
 
-      let receipt = { parsed: false, outcome: isOkStatus ? 'completed' : 'failed', finalHeadSha: '', summary: '' }
-      try {
-        const body = await readFinalAssistantBody(slot.taskId, run?.outputMessageId || null)
-        if (body) receipt = parseFixReceipt(body)
-      } catch {}
+      let effectiveStatus = status
+      let reconciledFrom = null
+      let preParsedReceipt = null
+      let alreadyArchived = false
+
+      if (status === 'reconciling') {
+        // Host explicitly reports the session still has an active resumed execution.
+        if (run?.taskBusy === true) {
+          if (slot.needsReview) {
+            slot.needsReview = false
+            changed = true
+          }
+          continue
+        }
+
+        let candidateReceipt = null
+        try {
+          const body = await readFinalAssistantBody(slot.taskId, run?.outputMessageId || null, {
+            minCreatedAt: slot.startedAt || null
+          })
+          if (body) candidateReceipt = parseFixReceipt(body)
+        } catch {}
+
+        if (!isVerifiedReceiptForSlot(candidateReceipt, slot)) {
+          if (!slot.needsReview) {
+            slot.needsReview = true
+            changed = true
+          }
+          continue
+        }
+
+        // Refuse automatic release if the worktree still has uncommitted changes.
+        if (slot.slotPath && host?.node && typeof host.node.request === 'function') {
+          try {
+            const insp = await callWorker('shuttle/inspect-slot', { slotPath: slot.slotPath }, { callId, timeoutMs: 10000 })
+            if (insp && insp.ok && insp.result?.isGitWorktree && insp.result.dirty) {
+              const dirtyMsg = 'reconciling: worktree has uncommitted changes; verify manually before releasing'
+              if (slot.runError !== dirtyMsg || !slot.needsReview) {
+                slot.runError = dirtyMsg
+                slot.needsReview = true
+                changed = true
+              }
+              continue
+            }
+          } catch {}
+        }
+
+        // Confirm the task is actually idle before touching the worktree or freeing the slot.
+        // Without explicit host `taskBusy: false`, archiving safe outcomes acts as an atomic
+        // idle check because Cindy's archive() fails with TASK_BUSY while any turn is live.
+        const canAutoArchive = AUTO_RECONCILE_SAFE_OUTCOMES.has(candidateReceipt.outcome)
+        let confirmedIdle = run?.taskBusy === false
+
+        if (!confirmedIdle && canAutoArchive && slot.taskId && typeof host?.tasks?.archive === 'function') {
+          try {
+            await host.tasks.archive({ taskId: slot.taskId })
+            confirmedIdle = true
+            alreadyArchived = true
+          } catch (archiveErr) {
+            if (isTaskBusyError(archiveErr)) {
+              if (slot.needsReview) {
+                slot.needsReview = false
+                changed = true
+              }
+              continue
+            }
+            if (!slot.needsReview) {
+              slot.needsReview = true
+              changed = true
+            }
+            continue
+          }
+        }
+
+        if (!confirmedIdle) {
+          if (slot.hidden && slot.taskId && typeof host?.tasks?.setHidden === 'function') {
+            try {
+              await host.tasks.setHidden({ taskId: slot.taskId, hidden: false })
+              slot.hidden = false
+              changed = true
+            } catch {}
+          }
+          if (!slot.needsReview) {
+            slot.needsReview = true
+            changed = true
+          }
+          continue
+        }
+
+        reconciledFrom = 'reconciling'
+        preParsedReceipt = candidateReceipt
+        effectiveStatus = candidateReceipt.outcome === 'failed' ? 'failed' : 'completed'
+        if (slot.needsReview) {
+          slot.needsReview = false
+          changed = true
+        }
+      } else if (!TERMINAL_RUN_STATUSES.has(status)) {
+        if (slot.needsReview) {
+          slot.needsReview = false
+          changed = true
+        }
+        continue
+      }
+
+      const isOkStatus = effectiveStatus === 'completed' || effectiveStatus === 'succeeded'
+
+      let receipt = preParsedReceipt || { parsed: false, pr: null, expectedHeadSha: '', outcome: isOkStatus ? 'completed' : 'failed', finalHeadSha: '', summary: '' }
+      if (!preParsedReceipt) {
+        try {
+          const body = await readFinalAssistantBody(slot.taskId, run?.outputMessageId || null)
+          if (body) receipt = parseFixReceipt(body)
+        } catch {}
+      }
 
       let heldRef = null
       if (slot.slotPath) {
@@ -1224,7 +1402,7 @@ function createRuntime(host, options = {}) {
       const startedAt = slot.startedAt || finishedAt
       const needsHuman = !isOkStatus || receipt.outcome === 'blocked_human' || receipt.outcome === 'failed'
 
-      let archived = false
+      let archived = alreadyArchived
       let revealed = false
       if (finishedTaskId && host && host.tasks) {
         if (needsHuman) {
@@ -1234,7 +1412,7 @@ function createRuntime(host, options = {}) {
               revealed = true
             } catch {}
           }
-        } else if (typeof host.tasks.archive === 'function') {
+        } else if (!archived && typeof host.tasks.archive === 'function') {
           try {
             await host.tasks.archive({ taskId: finishedTaskId })
             archived = true
@@ -1244,12 +1422,16 @@ function createRuntime(host, options = {}) {
 
       slot.status = 'idle'
       slot.creatingTask = false
+      slot.needsReview = false
       slot.lastPr = finishedPr
       slot.pr = null
       slot.taskId = null
       slot.runId = null
+      slot.runStatus = null
+      slot.runError = null
       slot.sessionMode = null
       slot.hidden = false
+      slot.startedAt = null
       slot.lastOutcome = receipt.outcome
       slot.lastSummary = receipt.summary
       slot.updatedAt = finishedAt
@@ -1271,7 +1453,7 @@ function createRuntime(host, options = {}) {
           taskId: finishedTaskId,
           runId: finishedRunId,
           allowPush: typeof prevDispatch?.allowPush === 'boolean' ? prevDispatch.allowPush : Boolean(config.allowPush),
-          status,
+          status: effectiveStatus,
           outcome: receipt.outcome,
           ok: runSucceeded,
           failureCount: runSucceeded ? 0 : (prevFailures + 1)
@@ -1287,7 +1469,8 @@ function createRuntime(host, options = {}) {
         sessionMode: finishedSessionMode,
         archived,
         revealed,
-        status,
+        status: effectiveStatus,
+        ...(reconciledFrom ? { reconciledFrom } : {}),
         outcome: receipt.outcome,
         finalHeadSha: receipt.finalHeadSha || '',
         heldRef,
@@ -1311,7 +1494,8 @@ function createRuntime(host, options = {}) {
         sessionMode: finishedSessionMode,
         archived,
         revealed,
-        status,
+        status: effectiveStatus,
+        ...(reconciledFrom ? { reconciledFrom } : {}),
         receipt,
         heldRef
       })
@@ -1580,7 +1764,7 @@ function createRuntime(host, options = {}) {
     const preparationId = [slotId, target.number, now, Math.random().toString(36).slice(2)].join('-')
     try {
       setSlot({ status: 'preparing', pr: target.number, preparationId, preparationRoot: effectiveWorktreeRoot,
-        needsReview: false, creatingTask: false, taskId: null, runId: null, startedAt: now, updatedAt: now })
+        needsReview: false, creatingTask: false, taskId: null, runId: null, runStatus: null, runError: null, startedAt: now, updatedAt: now })
       await persist()
 
       uncertain = true
@@ -1681,6 +1865,9 @@ function createRuntime(host, options = {}) {
         lockfileHash: prepData.lockfileHashAfter,
         taskId,
         runId,
+        runStatus: String(sent?.status || 'running').toLowerCase(),
+        runError: null,
+        needsReview: false,
         sessionMode: effectiveSessionMode,
         hidden: createdHidden,
         startedAt,
@@ -1982,7 +2169,7 @@ function createRuntime(host, options = {}) {
       })
     }
     if (['shuttle_control', 'shuttle_configure'].includes(name)) {
-      return withDispatchLock(() => changeSettings(name, args))
+      return withDispatchLock(() => changeSettings(name, args, callId))
     }
     if (name === 'shuttle_dispatch') {
       return await dispatchFixRound({
@@ -1997,10 +2184,123 @@ function createRuntime(host, options = {}) {
     return { ok: false, errorCode: 'UNKNOWN_TOOL', message: 'Unknown tool: ' + name }
   }
 
-  async function changeSettings(name, args) {
+  async function changeSettings(name, args, callId) {
     if (name === 'shuttle_control') {
-      if (args?.action === 'release_slot' && state.slots.some(s => s.pr === Number(args.pr) && s.runId)) {
-        return { ok: false, errorCode: 'RUN_STILL_RESERVED', message: 'Confirm run termination before releasing this slot.' }
+      if (args?.action === 'release_slot') {
+        const prNum = Math.floor(Number(args?.pr))
+        if (!Number.isFinite(prNum) || prNum < 1) {
+          return { ok: false, errorCode: 'INVALID_PR', message: 'Valid positive PR number is required.' }
+        }
+        // Reconcile first so finished or safely auto-reconcilable runs complete normally.
+        const reconciled = await reconcileActiveSlotsCore(callId)
+        const reconciledMatch = reconciled.find(r => Number(r.pr) === prNum) || null
+        const occupied = state.slots.find(s => Number(s.pr) === prNum && s.status !== 'idle')
+        if (!occupied) {
+          return {
+            ok: true,
+            action: 'release_slot',
+            pr: prNum,
+            reconciled: Boolean(reconciledMatch),
+            ...(reconciledMatch ? { receipt: reconciledMatch.receipt, heldRef: reconciledMatch.heldRef } : {}),
+            pausedPrs: state.pausedPrs,
+            priorityPrs: state.priorityPrs,
+            managedPrs: config.managedPrs,
+            excludedPrs: config.excludedPrs,
+            slots: state.slots
+          }
+        }
+        if (occupied.runId) {
+          if (args?.force !== true) {
+            return {
+              ok: false,
+              errorCode: 'RUN_STILL_RESERVED',
+              message: 'Confirm run termination before releasing this slot (pass force: true after verifying the task is idle).'
+            }
+          }
+          if (ACTIVE_RUN_STATUSES.has(occupied.runStatus) && !occupied.needsReview) {
+            return {
+              ok: false,
+              errorCode: 'RUN_STILL_ACTIVE',
+              message: `Host reports run ${occupied.runId} is still ${occupied.runStatus}; cancel or wait for it to finish before releasing.`
+            }
+          }
+        }
+
+        let heldRef = null
+        if (occupied.slotPath && host?.node && typeof host.node.request === 'function') {
+          try {
+            const rel = await callWorker('shuttle/release-slot', {
+              slotPath: occupied.slotPath,
+              pr: prNum,
+              anchorHeld: true
+            }, { callId, timeoutMs: 20000 })
+            if (rel && rel.ok && rel.result) {
+              if (rel.result.lockfileHash) occupied.lockfileHash = rel.result.lockfileHash
+              if (rel.result.heldRef) heldRef = rel.result.heldRef
+            }
+          } catch {}
+        }
+
+        const now = nowFn()
+        const releasedSlotId = occupied.id
+        const releasedTaskId = occupied.taskId
+        const releasedRunId = occupied.runId
+        const releasedStartedAt = occupied.startedAt || now
+        const releasedSessionMode = occupied.sessionMode || config.sessionMode || DEFAULT_SESSION_MODE
+        const cleanReason = typeof args?.reason === 'string' ? args.reason.trim().slice(0, 240) : ''
+
+        const res = applyControlAction(config, state, args || {}, now)
+        if (!res.ok) return res
+        config = res.config
+        state = res.state
+
+        const prKey = String(prNum)
+        const prevDispatch = state.dispatchedPrs?.[prKey]
+        if (prevDispatch && (!prevDispatch.runId || prevDispatch.runId === releasedRunId) && prevDispatch.status === 'running') {
+          state.dispatchedPrs[prKey] = {
+            ...prevDispatch,
+            finishedAt: now,
+            status: 'released_manually',
+            outcome: 'released_manually',
+            ok: false,
+            failureCount: Number(prevDispatch.failureCount || 0)
+          }
+        }
+        if (releasedRunId || releasedTaskId) {
+          if (!Array.isArray(state.recentRuns)) state.recentRuns = []
+          state.recentRuns.unshift({
+            pr: prNum,
+            slotId: releasedSlotId,
+            taskId: releasedTaskId,
+            runId: releasedRunId,
+            sessionMode: releasedSessionMode,
+            archived: false,
+            revealed: false,
+            status: 'released_manually',
+            outcome: 'released_manually',
+            finalHeadSha: '',
+            heldRef,
+            summary: cleanReason || 'Released manually via shuttle_control',
+            startedAt: releasedStartedAt,
+            finishedAt: now,
+            durationMs: Math.max(0, now - releasedStartedAt)
+          })
+          state.recentRuns = state.recentRuns.slice(0, 20)
+        }
+        await persist()
+        ensureSlotWatchTimer()
+        return {
+          ok: true,
+          action: res.action,
+          pr: res.pr,
+          forced: Boolean(args?.force),
+          heldRef,
+          pausedPrs: state.pausedPrs,
+          priorityPrs: state.priorityPrs,
+          managedPrs: config.managedPrs,
+          excludedPrs: config.excludedPrs,
+          slots: state.slots
+        }
       }
       const res = applyControlAction(config, state, args || {}, nowFn())
       if (!res.ok) return res
@@ -2268,6 +2568,7 @@ if (typeof module !== 'undefined' && module.exports) {
     evaluateSchedulePreRun,
     buildFixPrompt,
     parseFixReceipt,
+    isVerifiedReceiptForSlot,
     HOST_RESERVED_ERROR_CODES,
     sanitizeErrorCode,
     formatToolResultMessage,
