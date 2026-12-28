@@ -88,7 +88,14 @@
     var slots = $('#slots')
     slots.textContent = ''
     ;(state.slots || []).forEach(function (slot) {
-      var parts = [slot.id, slot.status || 'idle']
+      var statusLabel = slot.status || 'idle'
+      if (slot.status === 'running' && slot.runStatus && slot.runStatus !== 'running') {
+        statusLabel += ' (' + slot.runStatus + ')'
+      }
+      if (slot.status !== 'idle' && slot.needsReview) {
+        statusLabel += ' ⚠️'
+      }
+      var parts = [slot.id, statusLabel]
       if (slot.pr) parts.push('#' + slot.pr)
       if (slot.lastOutcome && slot.status === 'idle') parts.push(slot.lastOutcome)
       var children = [el('span', { text: parts.join(' · ') })]

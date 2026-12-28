@@ -39,6 +39,9 @@
         },
         "/properties/reason": {
           "description": "可选：暂停、排除、白名单、插队或释放槽位原因，记录于队列状态中。"
+        },
+        "/properties/force": {
+          "description": "可选：仅用于 release_slot。在核实任务已空闲但原运行记录仍滞留（如 reconciling / needsReview）时强制安全释放槽位并锚定本地未推送提交。"
         }
       }
     },

@@ -335,3 +335,295 @@ test('failed KV reads cannot overwrite live ownership with empty defaults', asyn
   await assert.rejects(rt.handleTool('shuttle_configure', { slotCount: 1 }), /offline/)
   assert.equal(writes, 0)
 })
+
+test('interrupted host run settles as terminal failure, anchors unpushed commits, and reveals hidden task', async t => {
+  const revealed = []
+  const releaseCalls = []
+  const { rt, saved } = runtime(t, {
+    state: {
+      slots: [{
+        id: 'slot-1', pr: 1, status: 'running', taskId: 'task-int', runId: 'run-int',
+        slotPath: '/slots/slot-1', expectedHeadSha: 'a'.repeat(40), prFingerprint: 'abc',
+        hidden: true, startedAt: now - 60000
+      }],
+      dispatchedPrs: { 1: { prFingerprint: 'abc', at: now - 60000, taskId: 'task-int', runId: 'run-int', status: 'running' } }
+    },
+    prepare({ method, params }) {
+      if (method === 'shuttle/release-slot') {
+        releaseCalls.push(params)
+        return { ok: true, result: { ok: true, heldRef: 'refs/shuttle/held/1', lockfileHash: 'lh-1' } }
+      }
+      return { ok: true, result: { ok: true } }
+    },
+    tasks: {
+      getRun: async () => ({ runId: 'run-int', status: 'interrupted', error: 'App exited mid-turn' }),
+      setHidden: async ({ taskId, hidden }) => { revealed.push({ taskId, hidden }) }
+    }
+  })
+  await rt.load()
+  assert.equal(saved.state.slots[0].status, 'idle')
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].runStatus, null)
+  assert.equal(releaseCalls.length, 1)
+  assert.equal(releaseCalls[0].anchorHeld, true)
+  assert.deepEqual(revealed, [{ taskId: 'task-int', hidden: false }])
+  assert.equal(saved.state.dispatchedPrs[1].status, 'interrupted')
+  assert.equal(saved.state.dispatchedPrs[1].ok, false)
+  assert.equal(saved.state.dispatchedPrs[1].failureCount, 1)
+  assert.equal(saved.state.recentRuns[0].status, 'interrupted')
+  assert.equal(saved.state.recentRuns[0].heldRef, 'refs/shuttle/held/1')
+})
+
+test('reconciling run surfaces status immediately and blocks auto-release on missing/mismatched/stale receipts, TASK_BUSY, or dirty worktree', async t => {
+  const sha = 'b'.repeat(40)
+  let runResp = { runId: 'run-rec', status: 'reconciling', error: 'No matching live execution or pending input' }
+  let messages = []
+  let dirty = false
+  let archiveMode = 'busy'
+  const releaseCalls = []
+
+  const { rt, saved } = runtime(t, {
+    state: {
+      slots: [{
+        id: 'slot-1', pr: 27672, status: 'running', taskId: 'task-27672', runId: 'run-rec',
+        slotPath: '/slots/slot-1', expectedHeadSha: sha, prFingerprint: 'fp-27672',
+        hidden: true, startedAt: now - 120000
+      }]
+    },
+    prepare({ method, params }) {
+      if (method === 'shuttle/inspect-slot') {
+        return { ok: true, result: { exists: true, isGitWorktree: true, dirty, unpushedCommits: 1 } }
+      }
+      if (method === 'shuttle/release-slot') {
+        releaseCalls.push(params)
+        return { ok: true, result: { ok: true, heldRef: 'refs/shuttle/held/27672' } }
+      }
+      return { ok: true, result: { ok: true } }
+    },
+    tasks: {
+      getRun: async () => runResp,
+      readMessages: async () => ({ items: messages, nextCursor: null }),
+      archive: async () => {
+        if (archiveMode === 'busy') throw Object.assign(new Error('The task is still working'), { code: 'TASK_BUSY' })
+        if (archiveMode === 'error') throw new Error('HOST_NOT_READY')
+        return { status: 'archived' }
+      }
+    }
+  })
+
+  // 1) No receipt yet -> immediately flags needsReview and surfaces runStatus/runError.
+  await rt.load()
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, true)
+  assert.equal(saved.state.slots[0].runStatus, 'reconciling')
+  assert.match(saved.state.slots[0].runError, /No matching live execution/)
+  assert.equal(rt.publicSnapshot().health.status, 'error')
+  assert.deepEqual(rt.publicSnapshot().health.uncertainSlots, ['slot-1'])
+  assert.equal((await rt.handleSchedulePreRun({ trigger: 'cron' })).action, 'allow')
+
+  // 2) Mismatched PR or stale timestamp receipt -> still rejected.
+  messages = [
+    { id: 'm1', role: 'assistant', createdAt: now - 500000, content: '```shuttle-receipt\n' + JSON.stringify({ pr: 27672, expectedHeadSha: sha, outcome: 'verified_local', summary: 'stale' }) + '\n```' },
+    { id: 'm2', role: 'assistant', createdAt: now - 10000, content: '```shuttle-receipt\n' + JSON.stringify({ pr: 99999, expectedHeadSha: sha, outcome: 'pushed', summary: 'wrong pr' }) + '\n```' }
+  ]
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, true)
+  assert.equal(releaseCalls.length, 0)
+
+  // 3) Host explicitly says taskBusy: true -> clears needsReview and keeps waiting.
+  runResp = { runId: 'run-rec', status: 'reconciling', taskBusy: true, error: 'Resumed turn running' }
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, false)
+
+  // 4) Valid receipt + clean worktree + archive throws TASK_BUSY -> still running, never touches worktree.
+  runResp = { runId: 'run-rec', status: 'reconciling', error: 'No matching live execution' }
+  messages = [
+    { id: 'm3', role: 'assistant', createdAt: now - 5000, content: 'Done.\n```shuttle-receipt\n' + JSON.stringify({ pr: 27672, expectedHeadSha: sha.slice(0, 12), finalHeadSha: '025483d11c', outcome: 'verified_local', summary: '87 tests passed' }) + '\n```' }
+  ]
+  archiveMode = 'busy'
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(releaseCalls.length, 0)
+
+  // 5) Valid receipt + dirty worktree -> refuses archive and release, flags needsReview.
+  dirty = true
+  archiveMode = 'ok'
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, true)
+  assert.match(saved.state.slots[0].runError, /uncommitted changes/)
+  assert.equal(releaseCalls.length, 0)
+
+  // 6) Clean worktree + archive succeeds -> safely auto-reconciles, anchors heldRef, frees slot, preserves 12h debounce.
+  dirty = false
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.slots[0].status, 'idle')
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].runStatus, null)
+  assert.equal(releaseCalls.length, 1)
+  assert.equal(releaseCalls[0].anchorHeld, true)
+  assert.equal(saved.state.recentRuns[0].status, 'completed')
+  assert.equal(saved.state.recentRuns[0].reconciledFrom, 'reconciling')
+  assert.equal(saved.state.recentRuns[0].outcome, 'verified_local')
+  assert.equal(saved.state.recentRuns[0].heldRef, 'refs/shuttle/held/27672')
+  assert.equal(saved.state.dispatchedPrs[27672].status, 'completed')
+  assert.equal(saved.state.dispatchedPrs[27672].ok, true)
+  assert.equal(main.isPrDebounced(saved.state, config, { number: 27672, prFingerprint: 'fp-27672' }, now + 3600000), true)
+})
+
+test('reconciling blocked_human reveals hidden task and holds slot until host confirms idle', async t => {
+  const sha = 'c'.repeat(40)
+  const revealed = []
+  let archivedCount = 0
+  let runResp = { runId: 'run-blk', status: 'reconciling' }
+  const { rt, saved } = runtime(t, {
+    state: {
+      slots: [{
+        id: 'slot-1', pr: 42, status: 'running', taskId: 'task-42', runId: 'run-blk',
+        slotPath: '/slots/slot-1', expectedHeadSha: sha, prFingerprint: 'fp-42',
+        hidden: true, startedAt: now - 30000
+      }]
+    },
+    prepare({ method }) {
+      if (method === 'shuttle/inspect-slot') return { ok: true, result: { exists: true, isGitWorktree: true, dirty: false } }
+      if (method === 'shuttle/release-slot') return { ok: true, result: { ok: true, heldRef: 'refs/shuttle/held/42' } }
+      return { ok: true, result: { ok: true } }
+    },
+    tasks: {
+      getRun: async () => runResp,
+      readMessages: async () => ({
+        items: [{
+          id: 'm-blk', role: 'assistant', createdAt: now - 1000,
+          content: '```shuttle-receipt\n' + JSON.stringify({ pr: 42, expectedHeadSha: sha, outcome: 'blocked_human', summary: 'Need product decision' }) + '\n```'
+        }],
+        nextCursor: null
+      }),
+      archive: async () => { archivedCount++ },
+      setHidden: async ({ taskId, hidden }) => { revealed.push({ taskId, hidden }) }
+    }
+  })
+
+  await rt.load()
+  assert.equal(archivedCount, 0)
+  assert.deepEqual(revealed, [{ taskId: 'task-42', hidden: false }])
+  assert.equal(saved.state.slots[0].status, 'running')
+  assert.equal(saved.state.slots[0].needsReview, true)
+
+  // Once host explicitly confirms taskBusy: false, blocked_human reconciles and releases without archiving.
+  runResp = { runId: 'run-blk', status: 'reconciling', taskBusy: false }
+  await rt.reconcileActiveSlots()
+  assert.equal(archivedCount, 0)
+  assert.equal(saved.state.slots[0].status, 'idle')
+  assert.equal(saved.state.recentRuns[0].outcome, 'blocked_human')
+  assert.equal(saved.state.recentRuns[0].reconciledFrom, 'reconciling')
+})
+
+test('parseFixReceipt takes the last valid receipt block and readMessages paginates past 10 pages', async t => {
+  const sha = 'd'.repeat(40)
+  const parsed = main.parseFixReceipt([
+    'Template example:',
+    '```shuttle-receipt',
+    JSON.stringify({ pr: 1, expectedHeadSha: sha, outcome: 'pushed | verified_local', summary: 'template' }),
+    '```',
+    'Actual final result:',
+    '```shuttle-receipt',
+    JSON.stringify({ pr: 25998, expectedHeadSha: sha, finalHeadSha: 'e'.repeat(40), outcome: 'pushed', summary: '170 tests passed' }),
+    '```'
+  ].join('\n'))
+  assert.equal(parsed.parsed, true)
+  assert.equal(parsed.pr, 25998)
+  assert.equal(parsed.outcome, 'pushed')
+  assert.equal(main.isVerifiedReceiptForSlot(parsed, { pr: 25998, expectedHeadSha: sha }), true)
+  assert.equal(main.isVerifiedReceiptForSlot(parsed, { pr: 25998, expectedHeadSha: 'f'.repeat(40) }), false)
+
+  let pagesRead = 0
+  const { rt, saved } = runtime(t, {
+    state: {
+      slots: [{
+        id: 'slot-1', pr: 25998, status: 'running', taskId: 'task-long', runId: 'run-long',
+        slotPath: '/slots/slot-1', expectedHeadSha: sha, prFingerprint: 'fp-25998', startedAt: now - 60000
+      }]
+    },
+    prepare({ method }) {
+      if (method === 'shuttle/inspect-slot') return { ok: true, result: { exists: true, isGitWorktree: true, dirty: false } }
+      return { ok: true, result: { ok: true } }
+    },
+    tasks: {
+      getRun: async () => ({ runId: 'run-long', status: 'reconciling' }),
+      archive: async () => ({ status: 'archived' }),
+      readMessages: async ({ after }) => {
+        pagesRead++
+        const page = Number(after || 0)
+        if (page < 11) {
+          return { items: [{ id: `p-${page}`, role: 'assistant', createdAt: now - 10000, content: `step ${page}` }], nextCursor: String(page + 1) }
+        }
+        return {
+          items: [{
+            id: 'p-final', role: 'assistant', createdAt: now - 1000,
+            content: '```shuttle-receipt\n' + JSON.stringify({ pr: 25998, expectedHeadSha: sha, outcome: 'pushed', summary: 'page 12 receipt' }) + '\n```'
+          }],
+          nextCursor: null
+        }
+      }
+    }
+  })
+
+  await rt.load()
+  assert.equal(pagesRead, 12)
+  assert.equal(saved.state.slots[0].status, 'idle')
+  assert.equal(saved.state.recentRuns[0].summary, 'page 12 receipt')
+})
+
+test('shuttle_control release_slot reconciles first, blocks force on active runs, and force-releases stuck reconciling slots with heldRef', async t => {
+  let runResp = { runId: 'run-1', status: 'running' }
+  const releaseCalls = []
+  const { rt, saved } = runtime(t, {
+    state: {
+      slots: [{
+        id: 'slot-1', pr: 1, status: 'running', taskId: 'task-1', runId: 'run-1',
+        slotPath: '/slots/slot-1', expectedHeadSha: 'a'.repeat(40), prFingerprint: 'abc',
+        startedAt: now - 60000
+      }],
+      dispatchedPrs: { 1: { prFingerprint: 'abc', at: now - 60000, taskId: 'task-1', runId: 'run-1', status: 'running' } }
+    },
+    prepare({ method, params }) {
+      if (method === 'shuttle/release-slot') {
+        releaseCalls.push(params)
+        return { ok: true, result: { ok: true, heldRef: 'refs/shuttle/held/1', lockfileHash: 'lh-manual' } }
+      }
+      return { ok: true, result: { ok: true } }
+    },
+    tasks: {
+      getRun: async () => runResp,
+      readMessages: async () => ({ items: [], nextCursor: null })
+    }
+  })
+
+  await rt.load()
+  // Even force: true refuses while host confirms run is actively running.
+  const activeRes = await rt.handleTool('shuttle_control', { action: 'release_slot', pr: 1, force: true })
+  assert.equal(activeRes.ok, false)
+  assert.equal(activeRes.errorCode, 'RUN_STILL_ACTIVE')
+
+  // Host transitions to reconciling without receipt -> non-force still guarded, force: true safely releases + anchors heldRef.
+  runResp = { runId: 'run-1', status: 'reconciling', error: 'Orphaned after restart' }
+  const guardedRes = await rt.handleTool('shuttle_control', { action: 'release_slot', pr: 1 })
+  assert.equal(guardedRes.ok, false)
+  assert.equal(guardedRes.errorCode, 'RUN_STILL_RESERVED')
+
+  const forcedRes = await rt.handleTool('shuttle_control', { action: 'release_slot', pr: 1, force: true, reason: 'Verified idle after restart' })
+  assert.equal(forcedRes.ok, true)
+  assert.equal(forcedRes.forced, true)
+  assert.equal(forcedRes.heldRef, 'refs/shuttle/held/1')
+  assert.equal(releaseCalls.length, 1)
+  assert.equal(releaseCalls[0].anchorHeld, true)
+  assert.equal(saved.state.slots[0].status, 'idle')
+  assert.equal(saved.state.slots[0].needsReview, false)
+  assert.equal(saved.state.slots[0].runStatus, null)
+  assert.equal(saved.state.dispatchedPrs[1].status, 'released_manually')
+  assert.equal(saved.state.recentRuns[0].outcome, 'released_manually')
+  assert.equal(saved.state.recentRuns[0].heldRef, 'refs/shuttle/held/1')
+})

@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -111,6 +111,10 @@
             "type": "string",
             "maxLength": 240,
             "description": "可选：暂停、排除、白名单、插队或释放槽位原因，记录于队列状态中。"
+          },
+          "force": {
+            "type": "boolean",
+            "description": "可选：仅用于 release_slot。在核实任务已空闲但原运行记录仍滞留（如 reconciling / needsReview）时强制安全释放槽位并锚定本地未推送提交。"
           }
         },
         "required": ["action", "pr"],
@@ -177,5 +181,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.19：新增派发停摆、队列积压、单个 PR 长期未获派发和扫描时间倒退告警。自动派发连续失败时退避重试。重启后核验任务，只有确认准备已结束且未创建任务时才自动回收超时槽位。任务回执丢失或状态不明时保留现场并提示人工核实。无需新增权限。"
+  "releaseNotes": "0.2.20：修复 Cindy 重启续跑后原运行记录进入 reconciling 导致槽位滞留的问题。补齐 interrupted 终态识别并立即透出宿主运行态与待核实提示；仅在校验到匹配本 PR 与 expectedHeadSha 的最终回执、工作树无未提交脏改动且确认任务已空闲（防 TASK_BUSY 并发误回收）后自动完成对账并锚定本地未推送提交；shuttle_control(release_slot) 支持先对账及在核实空闲后通过 force: true 安全释放。无需新增权限。"
 }
