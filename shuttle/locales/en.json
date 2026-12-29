@@ -1,7 +1,7 @@
 {
   "name": "Shuttle",
   "description": "Serially follow up many GitHub pull requests through 1–2 reusable worktree slots with zero-token batch scanning, stable fingerprinting, and focused short fix rounds.",
-  "whenToUse": "Check batch PR follow-up queue and worktree slot status, run a read-only batch PR scan, dispatch a focused single-PR fix round, or pause, resume, prioritize, exclude, or release a specific PR slot from chat.",
+  "whenToUse": "Check batch PR follow-up queue and worktree slot status, run a read-only batch PR scan, dispatch a focused single-PR fix round, or pause, resume, prioritize, exclude, release a specific PR slot, or recover a quarantined worktree from chat.",
   "panel": {
     "title": "Shuttle"
   },
@@ -26,6 +26,13 @@
         "/properties/force": {
           "description": "Optional: when true, bypass the 12-hour stable fingerprint debounce window."
         }
+      }
+    },
+    "shuttle_repair_slot": {
+      "description": "Preview recovery for a quarantined slot. Only apply=true creates and verifies a replacement in a new directory. Preserves the original and does not start dispatch.",
+      "parameters": {
+        "/properties/slotId": { "description": "Quarantined worktree slot." },
+        "/properties/apply": { "description": "Defaults to false for preview. Set true to create and activate a replacement." }
       }
     },
     "shuttle_control": {

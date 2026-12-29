@@ -219,6 +219,10 @@ function defaultState() {
     lastFingerprintAt: null,
     lastDebounce: null,
     lastError: null,
+    lastScanError: null,
+    lastDispatchError: null,
+    lastDispatchErrorAt: null,
+    lastDispatchErrorSlot: null,
     consecutiveScanFailures: 0,
     lastScanErrorAt: null,
     lastScanAlertAt: null,
@@ -247,7 +251,7 @@ function ensureSlots(slots, count) {
   }
   // A configuration change must never drop an occupied second slot.
   for (const slot of existing) {
-    if (slot?.id === 'slot-2' && count < 2 && slot.status !== 'idle') out.push(slot)
+    if (slot?.id === 'slot-2' && count < 2 && !['idle', 'quarantined'].includes(slot.status)) out.push(slot)
   }
   return out
 }
@@ -641,6 +645,24 @@ function queueClocks(state, config, now) {
   }
 }
 
+function worktreeScope(config) {
+  return JSON.stringify([config.repo, config.repoPath, config.worktreeRoot])
+}
+
+function slotRoot(slot, config, repo) {
+  return slot.recovery?.scope === worktreeScope(config)
+    ? slot.recovery.root : resolveEffectiveWorktreeRoot(config, repo)
+}
+
+// lastError remains a compatibility summary. A healthy slot cannot clear another slot's fault.
+function setDispatchError(state, slot, message, at) {
+  const fault = state.slots.find(s => s.status === 'quarantined')
+  state.lastDispatchError = message || fault?.lastSummary || null
+  state.lastDispatchErrorSlot = slot || fault?.id || null
+  state.lastDispatchErrorAt = at ?? fault?.updatedAt ?? null
+  if (!state.lastError?.startsWith('KV_SAVE_FAILED:')) state.lastError = state.lastScanError || state.lastDispatchError
+}
+
 function queueHealth(state, config, now) {
   const { since, backlogAt, idleAt } = queueClocks(state, config, now)
   const lastCompletedAt = state.lastCompletedAt === undefined
@@ -657,9 +679,13 @@ function queueHealth(state, config, now) {
     if (ageMs >= 90 * MINUTE && lastCompletedAt > start) starvedPrs.push(Number(number))
   }
   const uncertainSlots = (state.slots || []).filter(s => s.status !== 'idle' && s.needsReview).map(s => s.id)
+  const quarantinedSlots = (state.slots || []).filter(s => s.status === 'quarantined').map(s => ({
+    slotId: s.id, errorCode: s.faultCode, pr: s.faultPr, since: s.updatedAt, message: s.lastSummary
+  }))
   const failures = state.dispatchFailures || 0
   const scanRegressed = Boolean(state.lastScanAt && state.lastScanAt < state.scanHighWater)
   const alerts = []
+  if (quarantinedSlots.length) alerts.push(quarantinedSlots.map(s => s.slotId).join(', ') + ' 工作树已隔离')
   if (uncertainSlots.length) alerts.push(uncertainSlots.join(', ') + ' 需人工核实')
   if (scanRegressed) alerts.push('扫描时间倒退')
   if (failures) alerts.push('派发失败 ' + failures + ' 次')
@@ -670,7 +696,7 @@ function queueHealth(state, config, now) {
     lastDispatchAt: lastDispatchAt || null, lastCompletedAt, oldestEligibleAgeMs, starvedPrs,
     dispatchIdleMs, noCompletionMs, dispatchStalled: dispatchIdleMs >= 30 * MINUTE,
     queueStalled: noCompletionMs >= 45 * MINUTE, queueCritical: noCompletionMs >= 90 * MINUTE,
-    scanRegressed, uncertainSlots, dispatchFailures: failures, nextRetryAt: state.nextRetryAt || null,
+    scanRegressed, uncertainSlots, quarantinedSlots, dispatchFailures: failures, nextRetryAt: state.nextRetryAt || null,
     alert: alerts.join(' · ')
   }
 }
@@ -706,7 +732,7 @@ function summarizeHealth(state, config, now = Date.now()) {
   const lastError = typeof state?.lastError === 'string' && state.lastError.trim() ? state.lastError.trim() : null
   let status = 'ok'
   const queue = queueHealth(state, config, now)
-  if (queue.queueCritical || queue.scanRegressed || queue.uncertainSlots.length ||
+  if (queue.quarantinedSlots.length || queue.queueCritical || queue.scanRegressed || queue.uncertainSlots.length ||
       lastError || consecutiveScanFailures > 0 || scanStale) status = 'error'
   else if (queue.alert || stalledSlots.length > 0) status = 'warning'
 
@@ -718,6 +744,11 @@ function summarizeHealth(state, config, now = Date.now()) {
     scanStale,
     consecutiveScanFailures,
     lastError,
+    lastScanError: state.lastScanError || null,
+    lastScanErrorAt: state.lastScanErrorAt || null,
+    lastDispatchError: state.lastDispatchError || null,
+    lastDispatchErrorAt: state.lastDispatchErrorAt || null,
+    lastDispatchErrorSlot: state.lastDispatchErrorSlot || null,
     stalledSlots,
     observingSlots
   }
@@ -727,6 +758,7 @@ function formatBadgePayload(state, config, now = Date.now()) {
   const q = summarizeActionableQueue(state, config, now)
   const health = summarizeHealth(state, config, now)
   if (health.alert) return { type: 'badge', unread: true, summary: '⚠️ ' + health.alert.slice(0, 80) }
+  if (health.lastDispatchError) return { type: 'badge', unread: true, summary: '⚠️ 派发异常' }
   if (health.lastError) {
     const summary = q.running > 0 ? `⚠️ 扫描异常 · 运行中 ${q.running}` : '⚠️ 扫描异常（点开查看）'
     return { type: 'badge', unread: true, summary }
@@ -781,7 +813,7 @@ function evaluateSchedulePreRun(state, config, hookData = {}, now = Date.now()) 
   }
   if (health.alert) return allow(health.alert)
   if (health.lastError) {
-    return allow(`检测到扫描异常：${health.lastError.slice(0, 120)}`)
+    return allow(`检测到${health.lastScanError ? '扫描' : health.lastDispatchError ? '派发' : '运行'}异常：${health.lastError.slice(0, 120)}`)
   }
   if (health.scanStale) {
     const mins = health.scanAgeMs !== null ? Math.round(health.scanAgeMs / 60000) : null
@@ -1196,13 +1228,38 @@ function createRuntime(host, options = {}) {
     return loading
   }
 
+  function syncConfiguredSlots() {
+    const previous = Array.isArray(state.slots) ? state.slots : []
+    const scope = worktreeScope(config)
+    state.slots = ensureSlots(previous, config.slotCount).map(slot => {
+      if (slot.status === 'quarantined' && slot.faultScope !== scope) return emptySlot(slot.id)
+      if (slot.status === 'idle' && slot.recovery && slot.recovery.scope !== scope) return emptySlot(slot.id)
+      return slot
+    })
+    const oldFault = previous.find(s => s?.status === 'quarantined' && s.id === state.lastDispatchErrorSlot)
+    if (oldFault && !state.slots.some(s => s.id === oldFault.id && s.status === 'quarantined')) {
+      setDispatchError(state, null, null, null)
+      if (!state.lastDispatchError) state.dispatchFailures = 0
+    }
+  }
+
   async function initialize() {
     const saved = await kvStore.readAll()
     if (saved.config) config = normalizeConfig(saved.config)
     if (saved.state && typeof saved.state === 'object') {
       state = { ...defaultState(), ...saved.state }
+      if (!('lastScanError' in saved.state) && state.consecutiveScanFailures) state.lastScanError = state.lastError
+      if (!('lastDispatchError' in saved.state) && state.dispatchFailures) {
+        const failed = (Array.isArray(state.slots) ? state.slots : [])
+          .filter(s => ['prepare_failed', 'dispatch_failed'].includes(s?.lastOutcome))
+          .sort((a, b) => b.updatedAt - a.updatedAt)[0]
+        state.lastDispatchError = failed?.lastSummary || (!state.consecutiveScanFailures && state.lastError) || null
+        state.lastDispatchErrorAt = failed?.updatedAt || null
+        state.lastDispatchErrorSlot = failed?.id || null
+        state.lastError ||= state.lastDispatchError
+      }
     }
-    state.slots = ensureSlots(state.slots, config.slotCount)
+    syncConfiguredSlots()
     state.batch = { ...defaultBatch(), ...(state.batch || {}) }
     state.recentRuns = Array.isArray(state.recentRuns) ? state.recentRuns.slice(0, 20) : []
     state.queueClocks = queueClocks(state, config, nowFn())
@@ -1253,6 +1310,11 @@ function createRuntime(host, options = {}) {
       lastFingerprintAt: state.lastFingerprintAt,
       lastDebounce: state.lastDebounce,
       lastError: state.lastError,
+      lastScanError: state.lastScanError || null,
+      lastScanErrorAt: state.lastScanErrorAt || null,
+      lastDispatchError: state.lastDispatchError || null,
+      lastDispatchErrorAt: state.lastDispatchErrorAt || null,
+      lastDispatchErrorSlot: state.lastDispatchErrorSlot || null,
       totalOpenPrs: state.totalOpenPrs,
       autoExcludedPrs: Array.isArray(state.autoExcludedPrs) ? state.autoExcludedPrs : [],
       counts: summarizeBuckets(state.items),
@@ -1812,12 +1874,12 @@ function createRuntime(host, options = {}) {
           force: Boolean(force)
         },
         now: nowFn()
-      }, { callId, timeoutMs: 90000 })
+      }, { callId, timeoutMs: 90000 }).catch(err => ({ ok: false, message: String(err?.message || err) }))
 
       if (!res || !res.ok || !res.result?.ok) {
         const msg = res?.message || res?.result?.message || 'Worker scan failed'
         const now = nowFn()
-        state.lastError = msg
+        state.lastScanError = state.lastError = String(msg).slice(0, 300)
         state.consecutiveScanFailures = Number(state.consecutiveScanFailures || 0) + 1
         state.lastScanErrorAt = now
         const shouldAlert = state.consecutiveScanFailures >= SCAN_FAILURE_ALERT_THRESHOLD && (
@@ -1850,7 +1912,8 @@ function createRuntime(host, options = {}) {
       }
       state.lastFingerprint = data.fingerprint
       state.lastDebounce = data.debounce
-      state.lastError = null
+      state.lastScanError = null
+      state.lastError = state.lastDispatchError
       state.consecutiveScanFailures = 0
       state.lastScanErrorAt = null
       state.lastScanAlertAt = null
@@ -1902,7 +1965,18 @@ function createRuntime(host, options = {}) {
     return Math.max(0, target - done - active)
   }
 
-  async function dispatchSingleSlot({ requestedPr = null, dryRun = false, effectiveAllowPush = false, force = false, callId, now = nowFn() } = {}) {
+  async function dispatchSingleSlot(options) {
+    // Only a confirmed pre-task failure can retry the same PR in this round.
+    const isolated = []
+    for (;;) {
+      const result = await dispatchAttempt(options)
+      if (!result.quarantinedSlot) return isolated.length ? { ...result, isolated } : result
+      isolated.push(result.quarantinedSlot)
+      if (!state.slots.some(s => s.status === 'idle')) return { ...result, isolated }
+    }
+  }
+
+  async function dispatchAttempt({ requestedPr = null, dryRun = false, effectiveAllowPush = false, force = false, callId, now = nowFn() } = {}) {
     let target = null
     if (requestedPr !== null && requestedPr !== undefined) {
       const num = Math.floor(Number(requestedPr))
@@ -1953,12 +2027,15 @@ function createRuntime(host, options = {}) {
     }
 
     const idleSlot = state.slots.find(s => s.status === 'idle')
+    if (!idleSlot && state.slots.every(s => s.status === 'quarantined')) {
+      return { ok: false, errorCode: 'SLOTS_QUARANTINED', message: '所有槽位均已隔离，请用 shuttle_repair_slot 预览恢复方案。' }
+    }
     if (!idleSlot) {
       return { ok: false, errorCode: 'SLOTS_BUSY', message: 'All worktree slots are currently occupied.', slots: state.slots }
     }
 
     const repo = config.repo || state.lastRepo || ''
-    const effectiveWorktreeRoot = resolveEffectiveWorktreeRoot(config, repo)
+    const effectiveWorktreeRoot = slotRoot(idleSlot, config, repo)
 
     if (dryRun) {
       const planRes = await callWorker('shuttle/plan-switch', {
@@ -2019,6 +2096,7 @@ function createRuntime(host, options = {}) {
       state.slots = state.slots.map(s => (s.id === slotId ? { ...s, ...patch } : s))
     }
 
+    let slotFault = null
     let preparing = true
     let uncertain = false
     const preparationId = [slotId, target.number, now, Math.random().toString(36).slice(2)].join('-')
@@ -2043,7 +2121,9 @@ function createRuntime(host, options = {}) {
       }, { callId, timeoutMs: 120000, maxTotalMs: 420000 })
 
       if (!prep || !prep.ok || !prep.result?.ok) {
-        uncertain = !prep?.result?.preparationEnded
+        uncertain = prep?.result?.preparationEnded !== true
+        if (prep?.ok && !uncertain && prep.result?.ok === false &&
+            prep.result.errorCode === 'SLOT_WORKTREE_INVALID' && prep.result.slotPath) slotFault = prep.result
         throw Object.assign(new Error(prep?.message || prep?.result?.message || 'prepare-slot failed'),
           { code: prep?.errorCode || 'PREPARE_SLOT_FAILED' })
       }
@@ -2138,7 +2218,7 @@ function createRuntime(host, options = {}) {
         updatedAt: startedAt
       })
       state.lastDispatchAt = startedAt
-      if (state.dispatchFailures && !state.consecutiveScanFailures) state.lastError = null
+      setDispatchError(state, null, null, null)
       state.dispatchFailures = 0
       state.nextRetryAt = null
       const prevRec = state.dispatchedPrs[String(target.number)]
@@ -2187,8 +2267,24 @@ function createRuntime(host, options = {}) {
       }
     } catch (err) {
       const errMsg = String(err?.message || err)
-      if (!state.lastError?.startsWith('KV_SAVE_FAILED:')) state.lastError = String(errMsg).slice(0, 300)
+      const failedAt = nowFn()
+      setDispatchError(state, slotId, errMsg.slice(0, 300), failedAt)
       state.dispatchFailures = (state.dispatchFailures || 0) + 1
+      if (slotFault) {
+        setSlot({ status: 'quarantined', pr: null, startedAt: null, creatingTask: false,
+          faultCode: slotFault.errorCode, faultPr: target.number, faultScope: worktreeScope(config),
+          slotPath: slotFault.slotPath || null, lastOutcome: 'prepare_failed',
+          lastSummary: errMsg.slice(0, 300), updatedAt: failedAt })
+        state.nextRetryAt = null
+        try {
+          await persist()
+        } catch (saveError) {
+          ensureSlotWatchTimer()
+          throw saveError
+        }
+        await notifyUser(`织梭 ${slotId} 工作树损坏，已隔离。请用 shuttle_repair_slot 预览恢复方案。`, 'warning')
+        return { ok: false, errorCode: slotFault.errorCode, message: errMsg, quarantinedSlot: slotId }
+      }
       const delay = DISPATCH_RETRY_MINUTES[Math.min(state.dispatchFailures, DISPATCH_RETRY_MINUTES.length) - 1]
       state.nextRetryAt = nowFn() + delay * MINUTE
       setSlot({
@@ -2272,7 +2368,8 @@ function createRuntime(host, options = {}) {
 
     const first = await dispatchSingleSlot({ requestedPr, dryRun, effectiveAllowPush, force, callId, now })
     if (!first || !first.ok || !first.dispatched || dryRun || (requestedPr !== null && requestedPr !== undefined)) {
-      if (startedNewBatch && !(state.nextRetryAt > now && requestedPr == null) && state.batch.active && (!first || !first.ok || !first.dispatched) && countActiveSlots() === 0) {
+      const retryPending = first?.quarantinedSlot || (state.nextRetryAt > now && requestedPr == null)
+      if (startedNewBatch && !retryPending && state.batch.active && !first?.dispatched && countActiveSlots() === 0) {
         state.batch.active = false
         state.batch.finishedAt = nowFn()
         await persist()
@@ -2324,7 +2421,8 @@ function createRuntime(host, options = {}) {
       const filled = await fillIdleSlots({ allowPush: nextAllowPush })
       advancedList = filled.dispatched
       advanced = advancedList[0] || filled.lastStop || null
-      if (batchActive && advancedList.length === 0 && countActiveSlots() === 0 && !(state.nextRetryAt > nowFn())) {
+      const allQuarantined = state.slots.every(s => s.status === 'quarantined')
+      if (batchActive && !allQuarantined && advancedList.length === 0 && countActiveSlots() === 0 && !(state.nextRetryAt > nowFn())) {
         state.batch.active = false
         state.batch.finishedAt = nowFn()
         await persist()
@@ -2356,7 +2454,8 @@ function createRuntime(host, options = {}) {
   function ensureSlotWatchTimer() {
     const retryPending = config.autoDispatch && state.nextRetryAt &&
       !getMissingDispatchRequirements(config).length && summarizeActionableQueue(state, config, nowFn()).eligible
-    const needsWatch = retrySlotSave || retryPending || countActiveSlots() > 0 || state.batch?.active
+    const canAdvance = state.slots.some(s => s.status === 'idle')
+    const needsWatch = retrySlotSave || countActiveSlots() > 0 || (canAdvance && (retryPending || state.batch?.active))
     if (!needsWatch || options.enableTimer === false) {
       if (slotWatchTimer) {
         clearInterval(slotWatchTimer)
@@ -2424,6 +2523,7 @@ function createRuntime(host, options = {}) {
       const bucket = args && typeof args.bucket === 'string' ? args.bucket : 'all'
       return { ok: true, ...publicSnapshot(bucket) }
     }
+    if (name === 'shuttle_repair_slot') return withDispatchLock(() => repairSlot(args || {}, callId))
     if (name === 'shuttle_scan') {
       return await runScan({
         repo: args?.repo,
@@ -2446,6 +2546,44 @@ function createRuntime(host, options = {}) {
       })
     }
     return { ok: false, errorCode: 'UNKNOWN_TOOL', message: 'Unknown tool: ' + name }
+  }
+
+  async function repairSlot({ slotId, apply = false }, callId) {
+    const slot = state.slots.find(s => s.id === slotId)
+    if (!slot || slot.status !== 'quarantined' || slot.faultCode !== 'SLOT_WORKTREE_INVALID' ||
+        slot.faultScope !== worktreeScope(config) || slot.taskId || slot.runId || slot.creatingTask || slot.pr || slot.needsReview) {
+      return { ok: false, errorCode: 'SLOT_NOT_REPAIRABLE', message: '需要当前仓库已隔离且无活动任务的损坏槽位。' }
+    }
+    const res = await callWorker('shuttle/repair-slot', {
+      slotId, repoPath: config.repoPath, worktreeRoot: slotRoot(slot, config, config.repo), apply: apply === true
+    }, { callId, timeoutMs: 150000 }).catch(err => ({ ok: false, message: String(err?.message || err) }))
+    const receipt = res?.result
+    const validReplacement = receipt?.root && receipt.slotPath !== slot.slotPath &&
+      [receipt.root + '/' + slotId, receipt.root + '\\' + slotId].includes(receipt.slotPath)
+    if (!res?.ok || !receipt?.ok || receipt.slotId !== slotId || receipt.preservedPath !== slot.slotPath ||
+        receipt.dryRun !== (apply !== true) || (apply === true && !validReplacement)) {
+      return { ok: false, errorCode: 'REPAIR_FAILED', message: res?.message || receipt?.message || '未能核验新工作树，保留隔离。' }
+    }
+    if (apply !== true) return receipt
+    const replacement = { ...emptySlot(slotId), slotPath: receipt.slotPath,
+      recovery: { scope: slot.faultScope, root: receipt.root, preservedPath: receipt.preservedPath },
+      lastOutcome: 'repaired', updatedAt: nowFn() }
+    const prior = { slots: state.slots, lastDispatchError: state.lastDispatchError, lastDispatchErrorAt: state.lastDispatchErrorAt,
+      lastDispatchErrorSlot: state.lastDispatchErrorSlot, dispatchFailures: state.dispatchFailures }
+    state.slots = state.slots.map(s => s === slot ? replacement : s)
+    if (state.lastDispatchErrorSlot === slotId) {
+      setDispatchError(state, null, null, null)
+      if (!state.lastDispatchError) state.dispatchFailures = 0
+    }
+    try {
+      await persist()
+    } catch (err) {
+      Object.assign(state, prior)
+      ensureSlotWatchTimer()
+      throw err
+    }
+    ensureSlotWatchTimer()
+    return receipt
   }
 
   async function changeSettings(name, args, callId) {
@@ -2600,7 +2738,7 @@ function createRuntime(host, options = {}) {
         state.batch.finishedAt = nowFn()
       }
       config = normalizeConfig(patch, config)
-      state.slots = ensureSlots(state.slots, config.slotCount)
+      syncConfiguredSlots()
       await persist()
       if (options.enableTimer !== false) {
         rescheduleTimer()
@@ -2618,7 +2756,7 @@ function createRuntime(host, options = {}) {
     }
     if (msg.action === 'save-config') return withDispatchLock(async () => {
       config = normalizeConfig(msg.payload, config)
-      state.slots = ensureSlots(state.slots, config.slotCount)
+      syncConfiguredSlots()
       await persist()
       if (options.enableTimer !== false) rescheduleTimer()
       return publicSnapshot('all')

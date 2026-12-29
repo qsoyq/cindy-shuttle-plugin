@@ -797,3 +797,177 @@ test('reconciling observation clock survives restart and escalates after 5m inac
   assert.equal(reboot.rt.publicSnapshot().health.status, 'error')
   assert.deepEqual(reboot.rt.publicSnapshot().health.uncertainSlots, ['slot-1'])
 })
+
+function brokenSlot(params) {
+  return { ok: true, result: { ok: false, preparationEnded: true, errorCode: 'SLOT_WORKTREE_INVALID',
+    slotPath: params.worktreeRoot + '/' + params.slotId, message: 'missing .git' } }
+}
+
+test('confirmed worktree damage quarantines only that slot and sends the same PR once, including after restart', async t => {
+  for (const mode of ['automatic', 'explicit', 'batch']) {
+    const calls = []
+    let sends = 0
+    const settings = { slotCount: 2, autoDispatch: mode === 'automatic' }
+    const { rt, saved } = runtime(t, { settings, state: { lastScanAt: now },
+      tasks: { send: () => ({ runId: 'run-' + ++sends }) },
+      prepare({ params }) {
+        calls.push([params.slotId, params.targetPr])
+        if (params.slotId === 'slot-1') return brokenSlot(params)
+        return { ok: true, result: { ok: true, slotPath: '/slots/slot-2' } }
+      }
+    })
+    await rt.load()
+    if (mode === 'automatic') await rt.watchTick()
+    else await rt.dispatchFixRound(mode === 'explicit' ? { pr: 1 } : { batchCount: 2 })
+    assert.deepEqual(calls, [['slot-1', 1], ['slot-2', 1]])
+    assert.equal(sends, 1)
+    assert.deepEqual(saved.state.slots.map(s => s.status), ['quarantined', 'running'])
+    assert.equal(saved.state.nextRetryAt, null)
+    assert.equal(saved.state.recentRuns.length, 0)
+    assert.equal(saved.state.batch.failed, 0)
+    const reboot = runtime(t, { settings, state: saved.state }).rt
+    await reboot.load()
+    const { health, queueSummary } = reboot.publicSnapshot()
+    assert.equal(queueSummary.running, 1)
+    assert.equal(health.status, 'error')
+    assert.deepEqual(health.quarantinedSlots.map(s => s.slotId), ['slot-1'])
+    assert.deepEqual(health.stalledSlots, [])
+    assert.equal(health.lastDispatchError, 'missing .git')
+    assert.equal(health.lastDispatchErrorSlot, 'slot-1')
+    assert.equal(health.lastScanError, null)
+    assert.equal((await reboot.dispatchFixRound({ pr: 1 })).errorCode, 'PR_ALREADY_ACTIVE')
+  }
+})
+
+test('all slots damaged stops retries, preview is read-only, repair switches only a verified slot and survives reboot', async t => {
+  const settings = { slotCount: 2, autoDispatch: true }
+  const calls = []
+  let verified = false
+  const { rt, saved } = runtime(t, { settings, prepare({ method, params }) {
+    calls.push(method)
+    if (method === 'shuttle/prepare-slot') return brokenSlot(params)
+    assert.equal(method, 'shuttle/repair-slot')
+    return { ok: true, result: { ok: true, slotId: params.slotId, dryRun: !params.apply, preservedPath: '/slots/slot-1',
+      ...(verified ? { root: '/recovered/new', slotPath: '/recovered/new/slot-1' } : {}) } }
+  } })
+  await rt.watchTick()
+  await rt.watchTick()
+  assert.equal(calls.length, 2)
+  assert.equal((await rt.dispatchFixRound()).errorCode, 'SLOTS_QUARANTINED')
+  const before = structuredClone(saved)
+  const repair = apply => rt.handleTool('shuttle_repair_slot', { slotId: 'slot-1', apply })
+  assert.equal((await repair()).dryRun, true)
+  assert.equal((await repair(true)).ok, false)
+  assert.deepEqual(saved, before)
+  verified = true
+  assert.equal((await repair(true)).ok, true)
+  assert.deepEqual(saved.state.slots.map(s => s.status), ['idle', 'quarantined'])
+  assert.equal((await repair(true)).errorCode, 'SLOT_NOT_REPAIRABLE')
+  const reboot = runtime(t, { settings, state: saved.state, prepare({ params }) {
+    assert.equal(params.worktreeRoot, '/recovered/new')
+    return { ok: true, result: { ok: true, slotPath: '/recovered/new/slot-1' } }
+  } }).rt
+  assert.equal((await reboot.watchTick()).advanced.slotId, 'slot-1')
+  assert.equal(reboot.publicSnapshot().lastDispatchErrorSlot, 'slot-2')
+})
+
+test('uncertain preparation and shared failures do not replay on the other slot', async t => {
+  for (const ended of [false, true]) {
+    let calls = 0
+    const { rt } = runtime(t, { settings: { slotCount: 2, autoDispatch: true },
+      prepare() {
+        calls++
+        return { ok: true, result: { ok: false, preparationEnded: ended,
+          errorCode: ended ? 'FETCH_FAILED' : 'SLOT_WORKTREE_INVALID', message: 'offline' } }
+      }
+    })
+    await rt.watchTick()
+    assert.equal(calls, 1)
+    assert.equal(rt.publicSnapshot().slots[0].status, ended ? 'idle' : 'preparing')
+    assert.equal(rt.publicSnapshot().health.nextRetryAt, now + minute)
+    assert.equal((await rt.handleTool('shuttle_repair_slot', { slotId: 'slot-1', apply: true })).ok, false)
+  }
+})
+
+test('scan success and dispatch success clear only their own errors', async t => {
+  let badScan = true
+  let badDispatch = true
+  const { rt, saved } = runtime(t, { prepare({ method }) {
+    if (method === 'shuttle/scan') {
+      if (badScan) throw Error('scan failed')
+      return { ok: true, result: { ok: true, scannedAt: now, items: [item] } }
+    }
+    return { ok: true, result: { ok: !badDispatch, preparationEnded: true, message: 'dispatch failed', slotPath: '/slot' } }
+  } })
+  await rt.load()
+  await rt.runScan()
+  await rt.dispatchFixRound()
+  assert.equal(saved.state.lastScanError, 'scan failed')
+  assert.equal(saved.state.lastDispatchError, 'dispatch failed')
+  badScan = false
+  await rt.runScan()
+  assert.equal(rt.publicSnapshot().health.lastScanError, null)
+  assert.equal(rt.publicSnapshot().health.lastDispatchError, 'dispatch failed')
+  assert.equal(saved.state.lastError, 'dispatch failed')
+  badScan = true
+  badDispatch = false
+  await rt.runScan()
+  await rt.dispatchFixRound()
+  assert.equal(saved.state.lastDispatchError, null)
+  assert.equal(saved.state.lastError, 'scan failed')
+  assert.equal(saved.state.consecutiveScanFailures, 1)
+})
+
+test('failed repair save keeps the quarantined slot and never dispatches the replacement', async t => {
+  let failed = false
+  const { rt, saved } = runtime(t, {
+    write({ state }) {
+      if (state.slots[0].lastOutcome === 'repaired') {
+        failed = true
+        throw Error('save offline')
+      }
+    },
+    prepare({ method, params }) {
+      if (method === 'shuttle/prepare-slot') return brokenSlot(params)
+      return { ok: true, result: { ok: true, dryRun: false, slotId: 'slot-1', root: '/new',
+        preservedPath: '/slots/slot-1', slotPath: '/new/slot-1' } }
+    }
+  })
+  await rt.load()
+  await rt.dispatchFixRound()
+  await assert.rejects(rt.handleTool('shuttle_repair_slot', { slotId: 'slot-1', apply: true }), /save offline/)
+  assert.ok(failed)
+  assert.equal(rt.publicSnapshot().slots[0].status, 'quarantined')
+  assert.equal(saved.state.slots[0].status, 'quarantined')
+  assert.equal((await rt.dispatchFixRound()).errorCode, 'SLOTS_QUARANTINED')
+  assert.equal(rt.publicSnapshot().lastDispatchError, 'missing .git')
+})
+
+test('quarantine does not carry over to a new configured worktree root', async t => {
+  const { rt } = runtime(t, { prepare: ({ params }) => brokenSlot(params) })
+  await rt.load()
+  await rt.dispatchFixRound()
+  await rt.handleTool('shuttle_configure', { allowPush: true })
+  assert.equal(rt.publicSnapshot().slots[0].status, 'quarantined')
+  await rt.handleTool('shuttle_configure', { worktreeRoot: '/other' })
+  assert.equal(rt.publicSnapshot().slots[0].status, 'idle')
+  assert.equal(rt.publicSnapshot().lastDispatchError, null)
+})
+
+test('an upgraded snapshot exposes the legacy dispatch error and the first confirmed retry bypasses the broken slot', async t => {
+  let clock = now
+  const { rt } = runtime(t, {
+    clock: () => clock, settings: { slotCount: 2, autoDispatch: true },
+    state: { lastError: null, dispatchFailures: 15, nextRetryAt: now + minute,
+      slots: [{ id: 'slot-1', status: 'idle', lastOutcome: 'prepare_failed', lastSummary: 'lost .git', updatedAt: now }] },
+    prepare: ({ params }) => params.slotId === 'slot-1' ? brokenSlot(params)
+      : { ok: true, result: { ok: true, slotPath: '/slots/slot-2' } }
+  })
+  await rt.load()
+  assert.equal(rt.publicSnapshot().health.lastDispatchError, 'lost .git')
+  assert.equal(rt.publicSnapshot().health.lastScanError, null)
+  assert.equal((await rt.watchTick()).advanced.reason, 'dispatch-backoff')
+  clock += minute
+  assert.equal((await rt.watchTick()).advanced.slotId, 'slot-2')
+  assert.equal(rt.publicSnapshot().slots[0].status, 'quarantined')
+})

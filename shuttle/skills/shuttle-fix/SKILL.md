@@ -16,7 +16,7 @@ Do **not** reinvent PR fix methodology. When the official `cindy-github` plugin'
 
 ## 2. Shuttle Batch-Slot Overrides (Always Win Over Single-PR Defaults)
 
-1. **Stay strictly inside the assigned reusable slot.** Work only in the worktree directory and branch prepared by Shuttle (`shuttle/pr-<number>`). **Never** create extra worktrees, **never** run `git clean -fdx` (preserve reusable `node_modules`), and **never** create/modify single-PR schedules, `pr_card` follow-ups, or `pr-heartbeat-gate.mjs` waits — Shuttle owns batch scheduling and slot lifecycle.
+1. **Stay strictly inside the assigned reusable slot.** Work only in the worktree directory and branch prepared by Shuttle (`shuttle/pr-<number>` or its assigned slot-specific suffix when the original branch is occupied). **Never** create extra worktrees, **never** run `git clean -fdx` (preserve reusable `node_modules`), and **never** create/modify single-PR schedules, `pr_card` follow-ups, or `pr-heartbeat-gate.mjs` waits — Shuttle owns batch scheduling and slot lifecycle.
 2. **Fast 30-second triage — distinguish normal waiting from real human blockers.**
    - Routine external waiting (e.g. waiting for maintainer review/triage, automated discussion/confirmation threads, or review queue labels) is **normal workflow progress, NOT a blocker**. Unless a maintainer explicitly rejected the direction or asked to pause commits, still fix actionable technical issues in this PR (PR-related CI/unit failures, merge conflicts, clear technical review threads).
    - If no technical edits are needed and the PR is simply waiting on external review/discussion, stop silently and return **`waiting_external`**.
