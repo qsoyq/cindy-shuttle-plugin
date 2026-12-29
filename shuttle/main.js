@@ -2550,10 +2550,25 @@ function createRuntime(host, options = {}) {
 
   async function repairSlot({ slotId, apply = false }, callId) {
     const slot = state.slots.find(s => s.id === slotId)
-    if (!slot || slot.status !== 'quarantined' || slot.faultCode !== 'SLOT_WORKTREE_INVALID' ||
-        slot.faultScope !== worktreeScope(config) || slot.taskId || slot.runId || slot.creatingTask || slot.pr || slot.needsReview) {
-      return { ok: false, errorCode: 'SLOT_NOT_REPAIRABLE', message: '需要当前仓库已隔离且无活动任务的损坏槽位。' }
-    }
+    const refused = { ok: false, errorCode: 'SLOT_NOT_REPAIRABLE', message: '需要已隔离或已核实旧版准备失败且无活动任务的损坏槽位。' }
+    if (!slot || slot.taskId || slot.runId || slot.creatingTask || slot.pr || slot.needsReview || slot.startedAt) return refused
+    const scope = worktreeScope(config)
+    const root = slotRoot(slot, config, config.repo)
+    if (slot.status === 'idle' && slot.lastOutcome === 'prepare_failed' && slot.preparationId &&
+        slot.preparationRoot === root && slot.slotPath && state.lastDispatchErrorSlot === slotId) {
+      // Older versions returned a broken worktree to idle. Never trust a free-form summary.
+      const proof = await callWorker('shuttle/verify-legacy-slot', {
+        slotId, worktreeRoot: root, preparationId: slot.preparationId, slotPath: slot.slotPath
+      }, { callId, timeoutMs: 10000 }).catch(() => null)
+      if (!proof?.ok || !proof.result?.verified || proof.result.slotPath !== slot.slotPath ||
+          proof.result.preparationId !== slot.preparationId) return refused
+      if (apply === true) {
+        Object.assign(slot, { status: 'quarantined', faultCode: 'SLOT_WORKTREE_INVALID',
+          faultScope: scope, updatedAt: nowFn() })
+        await persist()
+      }
+    } else if (slot.status !== 'quarantined' || slot.faultCode !== 'SLOT_WORKTREE_INVALID' ||
+        slot.faultScope !== scope) return refused
     const res = await callWorker('shuttle/repair-slot', {
       slotId, repoPath: config.repoPath, worktreeRoot: slotRoot(slot, config, config.repo), apply: apply === true
     }, { callId, timeoutMs: 150000 }).catch(err => ({ ok: false, message: String(err?.message || err) }))

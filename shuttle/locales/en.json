@@ -29,7 +29,7 @@
       }
     },
     "shuttle_repair_slot": {
-      "description": "Preview recovery for a quarantined slot. Only apply=true creates and verifies a replacement in a new directory. Preserves the original and does not start dispatch.",
+      "description": "Preview recovery for a quarantined slot or a verified legacy failure with a missing .git file. Only apply=true creates and verifies a replacement in a new directory. Preserves the original and does not start dispatch.",
       "parameters": {
         "/properties/slotId": { "description": "Quarantined worktree slot." },
         "/properties/apply": { "description": "Defaults to false for preview. Set true to create and activate a replacement." }

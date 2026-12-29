@@ -971,3 +971,40 @@ test('an upgraded snapshot exposes the legacy dispatch error and the first confi
   assert.equal((await rt.watchTick()).advanced.slotId, 'slot-2')
   assert.equal(rt.publicSnapshot().slots[0].status, 'quarantined')
 })
+
+test('legacy slot recovery requires matching completion marker and missing .git, preview never mutates state', async t => {
+  const { default: worker } = await import('../shuttle/node/worker.cjs')
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-shuttle-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const slotId = 'slot-1'
+  const slotPath = path.join(root, slotId)
+  fs.mkdirSync(slotPath)
+  const marker = path.join(root, '.shuttle-slot-1.ended')
+  const { rt, saved } = runtime(t, {
+    settings: { worktreeRoot: root },
+    state: { dispatchFailures: 18, slots: [{ id: slotId, slotPath, status: 'idle', lastOutcome: 'prepare_failed',
+      preparationRoot: root, preparationId: 'done', lastSummary: 'legacy error' }] },
+    prepare({ method, params }) {
+      if (method === 'shuttle/verify-legacy-slot') return { ok: true, result: worker.handleRpc(method, params) }
+      assert.equal(method, 'shuttle/repair-slot')
+      if (params.apply) assert.equal(saved.state.slots[0].status, 'quarantined')
+      return { ok: true, result: { ok: true, slotId, preservedPath: slotPath, dryRun: !params.apply,
+        root: '/replacement', slotPath: '/replacement/slot-1' } }
+    }
+  })
+  const repair = apply => rt.handleTool('shuttle_repair_slot', { slotId, apply })
+  fs.writeFileSync(marker, 'wrong')
+  assert.equal((await repair(true)).ok, false)
+  fs.writeFileSync(marker, 'done')
+  fs.writeFileSync(path.join(slotPath, '.git'), 'exists')
+  assert.equal((await repair(true)).ok, false)
+  fs.unlinkSync(path.join(slotPath, '.git'))
+  assert.equal((await repair(false)).dryRun, true)
+  assert.equal(rt.publicSnapshot().slots[0].status, 'idle')
+  assert.equal((await repair(true)).ok, true)
+  assert.equal(saved.state.slots[0].lastOutcome, 'repaired')
+  assert.equal(saved.state.lastDispatchError, null)
+})

@@ -1616,6 +1616,16 @@ function handleRpc(method, params = {}) {
   if (method === 'shuttle/plan-switch') {
     return planWorktreeSwitch(params)
   }
+  if (method === 'shuttle/verify-legacy-slot') {
+    const { root, slotPath, slotId } = resolveSlotPath(params.worktreeRoot, params.slotId)
+    const marker = path.join(root, '.shuttle-' + slotId + '.ended')
+    if (params.slotPath !== slotPath || !params.preparationId ||
+        !fs.lstatSync(slotPath, { throwIfNoEntry: false })?.isDirectory() ||
+        fs.lstatSync(path.join(slotPath, '.git'), { throwIfNoEntry: false }) ||
+        !fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile() ||
+        fs.readFileSync(marker, 'utf8') !== params.preparationId) return { verified: false }
+    return { verified: true, slotPath, preparationId: params.preparationId }
+  }
   if (method === 'shuttle/repair-slot') return repairSlot(params)
   if (method === 'shuttle/inspect-slot') {
     return inspectSlot(params.slotPath)

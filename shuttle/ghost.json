@@ -93,7 +93,7 @@
     },
     {
       "name": "shuttle_repair_slot",
-      "description": "预览隔离槽位的恢复方案。仅明确传入 apply=true 才在新目录创建并验证替代工作树，保留旧现场，不启动派发。",
+      "description": "预览已隔离槽位或经核实缺少 .git 的旧版失败槽位的恢复方案。仅明确传入 apply=true 才在新目录创建并验证替代工作树，保留旧现场，不启动派发。",
       "parameters": {
         "type": "object",
         "properties": {
