@@ -987,7 +987,8 @@ test('legacy slot recovery requires matching completion marker and missing .git,
     settings: { worktreeRoot: root },
     state: { dispatchFailures: 18, slots: [{ id: slotId, slotPath, status: 'idle', lastOutcome: 'prepare_failed',
       preparationRoot: root, preparationId: 'done', lastSummary: 'legacy error' }] },
-    prepare({ method, params }) {
+    prepare({ method, params, timeoutMs }) {
+      assert.ok(timeoutMs >= 1000 && timeoutMs <= 120000)
       if (method === 'shuttle/verify-legacy-slot') return { ok: true, result: worker.handleRpc(method, params) }
       assert.equal(method, 'shuttle/repair-slot')
       if (params.apply) assert.equal(saved.state.slots[0].status, 'quarantined')

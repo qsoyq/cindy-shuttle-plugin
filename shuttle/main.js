@@ -2571,7 +2571,7 @@ function createRuntime(host, options = {}) {
         slot.faultScope !== scope) return refused
     const res = await callWorker('shuttle/repair-slot', {
       slotId, repoPath: config.repoPath, worktreeRoot: slotRoot(slot, config, config.repo), apply: apply === true
-    }, { callId, timeoutMs: 150000 }).catch(err => ({ ok: false, message: String(err?.message || err) }))
+    }, { callId, timeoutMs: 120000, maxTotalMs: 150000 }).catch(err => ({ ok: false, message: String(err?.message || err) }))
     const receipt = res?.result
     const validReplacement = receipt?.root && receipt.slotPath !== slot.slotPath &&
       [receipt.root + '/' + slotId, receipt.root + '\\' + slotId].includes(receipt.slotPath)
