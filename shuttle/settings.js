@@ -5,6 +5,7 @@
   var t = UI.t
   var $ = function (s) { return document.querySelector(s) }
   var currentRoute = null
+  var loadedForm = null
 
   function setStatus(text, warn) {
     var s = $('#status')
@@ -13,8 +14,8 @@
   }
 
   function render(state) {
-    if (!state) return
-    var cfg = state.config || {}
+    if (!state || !state.config) throw new Error('Missing configuration')
+    var cfg = state.config
     currentRoute = cfg.route ? Object.assign({}, cfg.route) : null
     $('#repo').value = cfg.repo || ''
     $('#author').value = cfg.author || ''
@@ -62,20 +63,21 @@
       warnEl.textContent = ''
     }
     $('#notify').value = cfg.notifyInstruction || ''
+    loadedForm = readForm()
+    $('.wrap').inert = false
   }
 
   function parseCsv(val) {
     return String(val || '').split(',').map(function (s) { return s.trim() }).filter(Boolean)
   }
 
-  function save(extra) {
-    setStatus(t('saving'))
+  function readForm() {
     var routeToSave = !currentRoute
       ? null
       : currentRoute.modelGroup
         ? Object.assign({}, currentRoute)
         : Object.assign({}, currentRoute, { effort: $('#effort').value || '' })
-    var payload = Object.assign({
+    return {
       repo: $('#repo').value,
       author: $('#author').value,
       repoPath: $('#repoPath').value,
@@ -97,10 +99,23 @@
       allowPush: Boolean($('#allowPush').checked),
       policyPrompt: $('#policyPrompt').value,
       notifyInstruction: $('#notify').value
-    }, extra || {})
+    }
+  }
+
+  function save(extra) {
+    if (!loadedForm) return
+    // Avoid overwriting changes made in chat or the panel with stale fields.
+    var payload = readForm()
+    Object.keys(payload).forEach(function (key) {
+      if (JSON.stringify(payload[key]) === JSON.stringify(loadedForm[key])) delete payload[key]
+    })
+    Object.assign(payload, extra || {})
+    setStatus(t('saving'))
+    $('.wrap').inert = true
     return UI.request('save-config', payload)
       .then(function (state) { render(state); setStatus(t('saved')) })
       .catch(function (err) { setStatus(t('saveFailed') + (err.code || err.message), true) })
+      .finally(function () { $('.wrap').inert = false })
   }
 
   $('#save').addEventListener('click', function () { save() })

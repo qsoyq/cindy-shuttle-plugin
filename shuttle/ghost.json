@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.22",
+  "version": "0.2.23",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -155,6 +155,10 @@
           "sessionMode": { "type": "string", "enum": ["unattended", "debug"], "description": "会话管理模式：unattended（无人值守：后台隐藏运行、完结自动归档、异常自动浮出）或 debug（调试/有人值守：侧边栏可见运行、正常完结自动归档）。" },
           "autoDispatch": { "type": "boolean", "description": "扫描发现待修 PR 且槽位空闲时是否自动派发。" },
           "allowPush": { "type": "boolean", "description": "是否默认授权 --force-with-lease 推送。" },
+          "intervalMinutes": {"type": "integer", "minimum": 5, "maximum": 1440, "description": "自动扫描间隔（分钟）。"},
+          "debounceHours": {"type": "number", "minimum": 0, "maximum": 168, "description": "相同 PR 状态的冷却小时数。"},
+          "notifyInstruction": {"type": "string", "maxLength": 1000, "description": "需要人工解阻时的通知指令，不含凭据。"},
+          "route": {"type": "object", "properties": {"agentKind": {"type": "string"}, "providerId": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"}, "fastMode": {"type": "boolean"}, "agentDeviceId": {"type": "string"}, "modelGroup": {"type": "string"}, "routeTaskEffort": {"type": "string"}}, "required": ["agentKind", "model"], "additionalProperties": false, "description": "从已核验的模型选择或配置快照恢复任务路由。保留原智能路由 ID 和设备，不修改全局路由。"},
           "baseSync": { "type": "boolean", "description": "独立评估仅基线或环境 CI 失败的 PR，落后基线满 72 小时且获授权才同步。默认关闭。" },
           "policyPrompt": { "type": "string", "description": "可选：仓库自定义跟进与门禁提示词（具体标签/评论语义、测试偏好等交给 Agent/LLM 灵活判断，保持插件本身通用无仓库特化）。" },
           "stopBatch": { "type": "boolean", "description": "为 true 时停止当前连续批处理续派（当前运行中的单条任务不受中断）。" }
@@ -195,5 +199,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.22：新增可选的 72 小时主干同步。仅在派发符合条件的 CI 失败任务时额外查询一次 GitHub 对比结果。需要原有推送授权和定向验证。相同基线问题连续等待三次或同步后复发时延长冷却。默认关闭，无新增权限。"
+  "releaseNotes": "0.2.23 恢复工作树隔离、故障转移和替代槽位复用。已确认损坏的槽位会被保留，修复任务可转至其他空闲槽位。设置页加载完成前禁止保存，并支持通过对话恢复模型路由、扫描和冷却时间及通知指令。保留可选的 72 小时主干同步，无新增宿主权限。"
 }

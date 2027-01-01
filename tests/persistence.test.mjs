@@ -1116,3 +1116,42 @@ test('legacy slot recovery requires matching completion marker and missing .git,
   assert.equal(saved.state.slots[0].lastOutcome, 'repaired')
   assert.equal(saved.state.lastDispatchError, null)
 })
+
+test('configuration restore preserves the replacement directory and base sync across restart and failover', async t => {
+  const route = { agentKind: 'acp', providerId: 'test', model: 'sample', modelGroup: 'group-1',
+    agentDeviceId: 'provider-1', effort: 'high', fastMode: false }
+  const recovery = { root: '/replacement', preservedPath: '/slots/slot-1',
+    scope: JSON.stringify([config.repo, config.repoPath, config.worktreeRoot]) }
+  const { rt, saved } = runtime(t, {
+    settings: { route: null, permissionMode: '', slotCount: 1 },
+    state: { items: [ciOnly], slots: [{ id: 'slot-1', status: 'idle', recovery, lastOutcome: 'prepare_failed' }],
+      dispatchFailures: 4, nextRetryAt: now - 1 }
+  })
+  await rt.load()
+  const patch = { route, slotCount: 2, allowPush: true, autoDispatch: true, baseSync: true,
+    intervalMinutes: 15, debounceHours: 6, notifyInstruction: 'human only', permissionMode: 'auto' }
+  assert.ok((await rt.handleTool('shuttle_configure', patch)).ok)
+  assert.equal((await rt.handleTool('shuttle_configure', { route: {}, slotCount: 1 })).ok, false)
+  const calls = []
+  const messages = []
+  const reloaded = runtime(t, {
+    state: saved.state, settings: saved.config,
+    prepare({ params }) {
+      calls.push([params.worktreeRoot, params.slotId, params.syncBaseRef])
+      if (params.slotId === 'slot-1') return brokenSlot(params)
+      return { ok: true, result: { ok: true, slotPath: '/slots/slot-2', branch: 'test',
+        headSha: ciOnly.headRefOid, pushRemote: 'origin', syncPushRepo: config.repo, baseComparison: comparison } }
+    },
+    tasks: { async send({ text }) { messages.push(text); return { runId: 'run' } } }
+  }).rt
+  await reloaded.load()
+  const snapshot = reloaded.publicSnapshot()
+  for (const [key, value] of Object.entries(patch)) assert.deepEqual(snapshot.config[key], value)
+  assert.ok(snapshot.dispatchReady)
+  await reloaded.watchTick()
+  assert.deepEqual(calls, [['/replacement', 'slot-1', 'main'], ['/slots', 'slot-2', 'main']])
+  assert.equal(messages.length, 1)
+  assert.ok(messages[0].includes(comparison.sha))
+  assert.equal(reloaded.publicSnapshot().health.dispatchFailures, 0)
+  assert.deepEqual(reloaded.publicSnapshot().slots.map(s => s.status), ['quarantined', 'running'])
+})

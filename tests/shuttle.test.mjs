@@ -3235,3 +3235,38 @@ test('missing .git preserves damaged files, local commits and registration durin
   assert.equal(git(repoPath, 'rev-parse', 'shuttle/pr-29'), local)
   assert.match(git(repoPath, 'worktree', 'list', '--porcelain'), /prunable/)
 })
+
+test('settings cannot submit a blank loading form or overwrite unrelated settings on a toggle', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const elements = new Map()
+  function el(selector) {
+    if (!elements.has(selector)) elements.set(selector, {
+      value: '', checked: false, inert: true, addEventListener(type, cb) { this[type] = cb }
+    })
+    return elements.get(selector)
+  }
+  let resolveState
+  const ready = new Promise(resolve => { resolveState = resolve })
+  const writes = []
+  const state = { config: { ...main.defaultConfig(), repo: 'owner/project', autoDispatch: true } }
+  const UI = {
+    t: key => key, initLocale: async () => {}, fillPermissionSelect() {}, fillSessionModeSelect() {}, fillEffortSelect() {},
+    request(action, data) {
+      if (action === 'get-state') return ready
+      writes.push(JSON.parse(JSON.stringify(data)))
+      return Promise.resolve(state)
+    }
+  }
+  runInNewContext(readFileSync('shuttle/settings.js', 'utf8'), {
+    window: { ShuttleUI: UI }, document: { querySelector: el }
+  })
+  el('#save').click()
+  el('#slotCount').change()
+  assert.deepEqual(writes, [])
+  resolveState(state)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(el('.wrap').inert, false)
+  el('#baseSync').checked = true
+  el('#baseSync').change()
+  assert.deepEqual(writes, [{ baseSync: true }])
+})

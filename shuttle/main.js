@@ -2834,6 +2834,13 @@ function createRuntime(host, options = {}) {
           patch[k] = args[k]
         }
       }
+      if (args?.route !== undefined) {
+        const route = normalizeRoute(args.route)
+        if (!route || !route.model.trim() || !route.agentKind.trim()) {
+          return { ok: false, errorCode: 'INVALID_ROUTE', message: '请提供有效的任务模型路由。' }
+        }
+        patch.route = route
+      }
       if (args?.stopBatch === true && state.batch && state.batch.active) {
         state.batch.active = false
         state.batch.finishedAt = nowFn()

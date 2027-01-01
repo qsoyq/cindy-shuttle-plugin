@@ -70,6 +70,10 @@
         "/properties/sessionMode": { "description": "会话管理模式：unattended（无人值守：后台隐藏运行、完结自动归档、异常自动浮出）或 debug（调试/有人值守：侧边栏可见运行、正常完结自动归档）。" },
         "/properties/autoDispatch": { "description": "扫描发现待修 PR 且槽位空闲时是否自动派发。" },
         "/properties/allowPush": { "description": "是否默认授权 --force-with-lease 推送。" },
+        "/properties/intervalMinutes": { "description": "自动扫描间隔（分钟）。" },
+        "/properties/debounceHours": { "description": "相同 PR 状态的冷却小时数。" },
+        "/properties/notifyInstruction": { "description": "需要人工解阻时的通知指令，不含凭据。" },
+        "/properties/route": { "description": "从已核验的模型选择或配置快照恢复任务路由。保留原智能路由 ID 和设备，不修改全局路由。" },
         "/properties/baseSync": { "description": "独立评估仅基线或环境 CI 失败的 PR，落后基线满 72 小时且获授权才同步。默认关闭。" },
         "/properties/policyPrompt": { "description": "可选：仓库自定义跟进与门禁提示词（具体标签/评论语义、测试偏好等交给 Agent/LLM 灵活判断，保持插件本身通用无仓库特化）。" },
         "/properties/stopBatch": { "description": "为 true 时停止当前连续批处理续派（当前运行中的单条任务不受中断）。" }

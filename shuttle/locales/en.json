@@ -70,6 +70,10 @@
         "/properties/sessionMode": { "description": "Session visibility mode: unattended (hidden background tasks, auto-archived on finish, revealed on human blockers) or debug (visible in sidebar while running, auto-archived on clean finish)." },
         "/properties/autoDispatch": { "description": "Whether background scans auto-dispatch fixes." },
         "/properties/allowPush": { "description": "Default authorization for --force-with-lease pushes." },
+        "/properties/intervalMinutes": { "description": "Scan interval in minutes." },
+        "/properties/debounceHours": { "description": "Cooldown in hours for unchanged PRs." },
+        "/properties/notifyInstruction": { "description": "Notification instruction for human blockers. Do not include credentials." },
+        "/properties/route": { "description": "Restore a verified task route from a model selection or configuration snapshot. Does not edit global routing." },
         "/properties/baseSync": { "description": "Assess baseline-only CI failures for base sync after 72 hours. Off by default. Requires push authorization." },
         "/properties/policyPrompt": { "description": "Optional repo-specific follow-up and gate instructions passed to the Agent/LLM so repository rules stay prompt-driven rather than hard-coded." },
         "/properties/stopBatch": { "description": "When true, stop chaining further PRs in the current batch." }
