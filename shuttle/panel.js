@@ -96,6 +96,7 @@
         statusLabel += ' ⚠️'
       }
       var parts = [slot.id, statusLabel]
+      if (slot.status === 'quarantined') parts.push(t('repairHint'))
       if (slot.pr) parts.push('#' + slot.pr)
       if (slot.lastOutcome && slot.status === 'idle') parts.push(slot.lastOutcome)
       var children = [el('span', { text: parts.join(' · ') })]
@@ -153,10 +154,12 @@
       })
     }
 
-    if (state.health && state.health.alert) {
-      setStatus([state.health.alert, state.lastError].filter(Boolean).join(' · '), true)
-    } else if (state.lastError) {
-      setStatus(state.lastError, true)
+    var issues = [state.health && state.health.alert]
+    if (state.lastScanError) issues.push(t('scanIssue') + state.lastScanError)
+    if (state.lastDispatchError) issues.push(t('dispatchIssue') + state.lastDispatchError)
+    if (state.lastError && state.lastError !== state.lastScanError && state.lastError !== state.lastDispatchError) issues.push(state.lastError)
+    if (issues.some(Boolean)) {
+      setStatus(issues.filter(Boolean).join(' · '), true)
     } else if (state.health && Array.isArray(state.health.stalledSlots) && state.health.stalledSlots.length > 0) {
       var stalledDesc = state.health.stalledSlots.map(function (s) {
         return s.slotId + ' (#' + s.pr + ', ' + Math.round((s.elapsedMs || 0) / 60000) + 'm)'

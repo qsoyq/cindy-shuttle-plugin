@@ -9,7 +9,7 @@ const readline = require('node:readline')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { createHash } = require('node:crypto')
+const { createHash, randomBytes } = require('node:crypto')
 const { execFileSync, spawn } = require('node:child_process')
 
 function expandHome(p) {
@@ -905,6 +905,7 @@ function planWorktreeSwitch({
   hasUnpushedCommits = false,
   targetPr,
   targetSha,
+  branch = `shuttle/pr-${Number(targetPr)}`,
   lockfileHashBefore = null,
   lockfileHashAfter = null,
   cleanPaths = DEFAULT_CLEAN_PATHS,
@@ -922,14 +923,14 @@ function planWorktreeSwitch({
   steps.push({ kind: 'git-reset-hard' })
   steps.push({ kind: 'git-clean-untracked', args: ['clean', '-fd'] })
   steps.push({ kind: 'clean-build-artifacts', paths: [...cleanPaths] })
-  steps.push({ kind: 'checkout-branch', branch: `shuttle/pr-${num}`, commit: targetSha })
+  steps.push({ kind: 'checkout-branch', branch, commit: targetSha })
   const needsInstall = Boolean(lockfileHashAfter && lockfileHashBefore !== lockfileHashAfter)
   if (needsInstall) {
     steps.push({ kind: 'install-deps', command: installCommand })
   }
   return {
     slotId: String(slotId || 'slot-1'),
-    branch: `shuttle/pr-${num}`,
+    branch,
     targetSha,
     needsInstall,
     usesCleanFdx: false,
@@ -1109,7 +1110,7 @@ function emitProgress(msg) {
 }
 
 function parseSlotNumberFromBranch(branch) {
-  const m = /^shuttle\/pr-(\d+)$/.exec(String(branch || '').trim())
+  const m = /^shuttle\/pr-(\d+)(?:-slot-[12]-[a-f0-9]{12})?$/.exec(String(branch || '').trim())
   return m ? Number(m[1]) : null
 }
 
@@ -1243,6 +1244,65 @@ function compareBase(repo, base, head, run = execFileSync) {
   return null
 }
 
+// Only confirmed local worktree faults may bypass the queue-wide retry policy.
+function invalidWorktree(slotPath, reason) {
+  return Object.assign(new Error(`Invalid Shuttle worktree at ${slotPath}: ${reason}`),
+    { code: 'SLOT_WORKTREE_INVALID', slotPath })
+}
+
+function checkSlotWorktree(slotPath, baseRepo) {
+  const stat = fs.lstatSync(slotPath, { throwIfNoEntry: false })
+  if (!stat) {
+    if (baseRepo && fs.existsSync(baseRepo)) {
+      const registered = runGit(baseRepo, ['worktree', 'list', '--porcelain', '-z']).split('\0')
+      const canonical = fs.existsSync(path.dirname(slotPath))
+        ? path.join(fs.realpathSync(path.dirname(slotPath)), path.basename(slotPath)) : slotPath
+      if (registered.includes('worktree ' + canonical)) throw invalidWorktree(slotPath, 'registered directory missing')
+    }
+    return inspectSlot(slotPath)
+  }
+  if (!stat.isDirectory() || !fs.lstatSync(path.join(slotPath, '.git'), { throwIfNoEntry: false })?.isFile()) {
+    throw invalidWorktree(slotPath, 'missing or unsafe linked .git file')
+  }
+  const commonDir = cwd => fs.realpathSync(runGit(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']))
+  const expected = baseRepo && commonDir(baseRepo)
+  try {
+    const gitDir = runGit(slotPath, ['rev-parse', '--absolute-git-dir'])
+    if (!fs.lstatSync(path.join(gitDir, 'index'), { throwIfNoEntry: false })?.isFile()) throw Error('missing worktree index')
+    const backlink = fs.readFileSync(path.join(gitDir, 'gitdir'), 'utf8').trim()
+    if (fs.realpathSync(path.resolve(gitDir, backlink)) !== fs.realpathSync(path.join(slotPath, '.git')) ||
+        (expected && commonDir(slotPath) !== expected)) throw Error('worktree ownership mismatch')
+    const info = inspectSlot(slotPath)
+    if (!info.isGitWorktree) throw Error('unreadable HEAD')
+    if (info.branch !== 'HEAD' && !info.prFromBranch) throw Error('not a Shuttle branch')
+    return info
+  } catch (err) {
+    throw invalidWorktree(slotPath, err.message)
+  }
+}
+
+// Leave the original files, index, branch and registration untouched, even after a lost reply.
+function repairSlot({ repoPath, worktreeRoot, slotId, apply = false }) {
+  const base = expandHome(repoPath)
+  if (!base || !path.isAbsolute(base)) throw Error('Repair requires an absolute local repoPath')
+  const { slotPath: preservedPath } = resolveSlotPath(worktreeRoot, slotId)
+  const head = runGit(base, ['rev-parse', '--verify', 'HEAD^{commit}'])
+  const parent = path.join(os.homedir(), '.cindy-shuttle', 'recovered')
+  const preview = { slotId, preservedPath, parent, head }
+  if (apply !== true) return { ok: true, dryRun: true, ...preview }
+  fs.mkdirSync(parent, { recursive: true })
+  const root = fs.mkdtempSync(path.join(parent, 'replacement-'))
+  const { slotPath } = resolveSlotPath(root, slotId)
+  try {
+    runGit(base, ['-c', 'core.hooksPath=' + path.join(root, 'no-hooks'), 'worktree', 'add', '--detach', slotPath, head], { timeout: 120000 })
+    const info = checkSlotWorktree(slotPath, base)
+    if (!info.isGitWorktree || info.headSha !== head || info.dirty) throw Error('Replacement verification failed')
+    return { ok: true, dryRun: false, ...preview, root, slotPath }
+  } catch (err) {
+    throw Error(`Replacement at ${slotPath} not activated: ${err.message}`)
+  }
+}
+
 function prepareSlotWorktree({
   repoPath,
   worktreeRoot,
@@ -1267,7 +1327,7 @@ function prepareSlotWorktree({
 
   const { slotId: cleanSlotId, root, slotPath } = resolveSlotPath(worktreeRoot, slotId)
   const baseRepo = expandHome(repoPath)
-  const before = inspectSlot(slotPath)
+  const before = checkSlotWorktree(slotPath, baseRepo)
   const gitBase = before.isGitWorktree ? slotPath : baseRepo
   if (!gitBase || !fs.existsSync(gitBase)) {
     throw new Error('repoPath must point to an existing local git repository when initializing a slot')
@@ -1292,7 +1352,7 @@ function prepareSlotWorktree({
   if (!before.isGitWorktree) {
     fs.mkdirSync(root, { recursive: true })
     if (fs.existsSync(slotPath)) {
-      throw new Error(`Slot path exists but is not a git worktree: ${slotPath}`)
+      throw invalidWorktree(slotPath, 'unexpected path during creation')
     }
     emitProgress(`creating worktree ${cleanSlotId} for PR #${num}`)
     runGit(baseRepo, ['worktree', 'add', '--detach', slotPath, targetSha], { timeout: 120000 })
@@ -1301,24 +1361,36 @@ function prepareSlotWorktree({
       previousHeldRef = `refs/shuttle/held/${effectivePrevPr}`
       runGit(slotPath, ['update-ref', previousHeldRef, before.headSha])
     }
-    runGit(slotPath, ['reset', '--hard'])
-    runGit(slotPath, ['clean', '-fd'])
+    try {
+      runGit(slotPath, ['reset', '--hard'])
+      runGit(slotPath, ['clean', '-fd'])
+    } catch (err) {
+      throw invalidWorktree(slotPath, err.message)
+    }
   }
 
   const removedArtifacts = removeMatchingArtifacts(slotPath, cleanPaths)
-  const branch = `shuttle/pr-${num}`
-  runGit(slotPath, ['checkout', '-B', branch, targetSha])
+  // Never reset a branch still owned by another (possibly quarantined) slot.
+  let branch = `shuttle/pr-${num}`
+  if (before.branch !== branch && gitCommitExists(slotPath, 'refs/heads/' + branch)) {
+    // The old registration may already be pruned while its unpushed branch still exists.
+    const suffix = '-' + cleanSlotId + '-'
+    branch = before.branch?.startsWith(branch + suffix) && before.prFromBranch === num
+      ? before.branch : branch + suffix + randomBytes(6).toString('hex')
+  }
+  runGit(slotPath, ['checkout', before.branch === branch ? '-B' : '-b', branch, targetSha])
   const headSha = runGit(slotPath, ['rev-parse', 'HEAD'])
   const lockfileHashAfter = computeLockfileHash(slotPath)
   const effectiveInstallCmd = detectInstallCommand(slotPath, installCommand)
 
   const plan = planWorktreeSwitch({
     slotId: cleanSlotId,
+    branch,
     previousPr: effectivePrevPr,
     hasUnpushedCommits: hasUnpushed,
     targetPr: num,
     targetSha,
-    lockfileHashBefore: before.lockfileHash,
+    lockfileHashBefore: before.branch === 'HEAD' ? null : before.lockfileHash,
     lockfileHashAfter,
     cleanPaths,
     installCommand: effectiveInstallCmd || 'pnpm install --frozen-lockfile --prefer-offline'
@@ -1449,7 +1521,7 @@ function pushSlotLease({
   if (!info.isGitWorktree) {
     return { ok: false, errorCode: 'SLOT_NOT_WORKTREE', message: `Slot is not a git worktree: ${slotPath}` }
   }
-  if (info.branch !== `shuttle/pr-${num}`) {
+  if (info.prFromBranch !== num) {
     return { ok: false, errorCode: 'BRANCH_MISMATCH', message: `Expected branch shuttle/pr-${num}, got ${info.branch}` }
   }
   if (info.dirty) {
@@ -1568,6 +1640,17 @@ function handleRpc(method, params = {}) {
   if (method === 'shuttle/plan-switch') {
     return planWorktreeSwitch(params)
   }
+  if (method === 'shuttle/verify-legacy-slot') {
+    const { root, slotPath, slotId } = resolveSlotPath(params.worktreeRoot, params.slotId)
+    const marker = path.join(root, '.shuttle-' + slotId + '.ended')
+    if (params.slotPath !== slotPath || !params.preparationId ||
+        !fs.lstatSync(slotPath, { throwIfNoEntry: false })?.isDirectory() ||
+        fs.lstatSync(path.join(slotPath, '.git'), { throwIfNoEntry: false }) ||
+        !fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile() ||
+        fs.readFileSync(marker, 'utf8') !== params.preparationId) return { verified: false }
+    return { verified: true, slotPath, preparationId: params.preparationId }
+  }
+  if (method === 'shuttle/repair-slot') return repairSlot(params)
   if (method === 'shuttle/inspect-slot') {
     return inspectSlot(params.slotPath)
   }
@@ -1598,7 +1681,8 @@ async function handleRpcAsync(method, params = {}) {
     try {
       result = await prepareSlotAsync(params)
     } catch (err) {
-      result = { ok: false, message: err.message, preparationEnded: true }
+      result = { ok: false, message: err.message, preparationEnded: true,
+        ...(err.code === 'SLOT_WORKTREE_INVALID' ? { errorCode: err.code, slotPath: err.slotPath } : {}) }
     }
     // A lost RPC response is not proof that the worker stopped. Keep one receipt per slot.
     try {

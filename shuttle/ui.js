@@ -4,6 +4,7 @@
   var locale = 'en'
   var DICT = {
     zh: {
+      repairHint: '已隔离，可用 shuttle_repair_slot 预览恢复', scanIssue: '扫描异常：', dispatchIssue: '派发异常：',
       saved: '已保存', saving: '保存中…', saveFailed: '保存失败：', loading: '读取中…', loadFailed: '读取失败：',
       repoTitle: '目标仓库', repoPathLabel: '本地仓库目录', repoFieldLabel: 'GitHub 仓库', authorFieldLabel: 'PR 作者（留空=全部）',
       repoPlaceholder: 'owner/repo', authorPlaceholder: 'GitHub 用户名',
@@ -66,6 +67,7 @@
       q_running: '运行中', q_eligible: '待派发', q_cooldown: '冷却'
     },
     en: {
+      repairHint: 'Quarantined, preview recovery with shuttle_repair_slot', scanIssue: 'Scan error: ', dispatchIssue: 'Dispatch error: ',
       saved: 'Saved', saving: 'Saving…', saveFailed: 'Save failed: ', loading: 'Loading…', loadFailed: 'Load failed: ',
       repoTitle: 'Target repository', repoPathLabel: 'Local repo directory', repoFieldLabel: 'GitHub repo', authorFieldLabel: 'PR author (blank = all)',
       repoPlaceholder: 'owner/repo', authorPlaceholder: 'GitHub username',
