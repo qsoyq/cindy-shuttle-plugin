@@ -3168,3 +3168,20 @@ test('0.2.16 error/stalled badges, consecutive scan failure alerts, health summa
   const manifest = JSON.parse(readFileSync('shuttle/ghost.json', 'utf8'))
   assert.ok(Array.isArray(manifest.subscribe?.hooks) && manifest.subscribe.hooks.includes('will-schedule-run'))
 })
+
+test('base comparison uses the upstream ref and pinned head and fails closed on partial evidence', () => {
+  const head = 'a'.repeat(40)
+  const sha = 'b'.repeat(40)
+  const mergedAt = '2026-12-29T03:04:28Z'
+  const result = worker.compareBase('owner/project', 'main', head, (cmd, args) => {
+    assert.equal(cmd, 'gh')
+    assert.equal(args[1], 'repos/owner/project/compare/main...' + head + '?per_page=1')
+    return JSON.stringify({ sha, behind: 986, mergedAt })
+  })
+  assert.deepEqual(result, { sha, behind: 986, mergeBaseAt: Date.parse(mergedAt) })
+  for (const value of ['garbage', '{}', JSON.stringify({ sha, behind: -1, mergedAt })]) {
+    assert.equal(worker.compareBase('owner/project', 'main', head, () => value), null)
+  }
+  assert.equal(worker.compareBase('owner/project', 'main', head, () => { throw Error('timeout') }), null)
+  assert.equal(worker.compareBase('owner/project', '../main', head, () => 'bad'), null)
+})

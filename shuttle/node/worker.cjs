@@ -1224,6 +1224,25 @@ function runInstallCommandAsync(cmd, cmdArgs, cwd, label, timeoutMs = 360000, he
   })
 }
 
+// Compare the live upstream branch to the pinned PR head. Never infer age
+// from PR creation, comments, the fork's default branch or the last scan.
+function compareBase(repo, base, head, run = execFileSync) {
+  if (!/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo) || !/^[a-f0-9]{40}$/i.test(head) ||
+      !/^[a-z0-9_][a-z0-9_.\/-]*$/i.test(base) || base.includes('..')) return null
+  try {
+    const endpoint = `repos/${repo}/compare/${encodeURIComponent(base)}...${head}?per_page=1`
+    const raw = run('gh', ['api', endpoint, '--jq',
+      '{sha:.base_commit.sha, behind:.behind_by, mergedAt:.merge_base_commit.commit.committer.date}'],
+      { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] })
+    const { sha, behind, mergedAt } = JSON.parse(raw)
+    const mergeBaseAt = Date.parse(mergedAt)
+    if (/^[a-f0-9]{40}$/i.test(sha) && Number.isSafeInteger(behind) && behind >= 0 && mergeBaseAt > 0) {
+      return { sha, behind, mergeBaseAt }
+    }
+  } catch { /* A comparison outage must not prevent a normal repair. */ }
+  return null
+}
+
 function prepareSlotWorktree({
   repoPath,
   worktreeRoot,
@@ -1233,6 +1252,7 @@ function prepareSlotWorktree({
   targetSha,
   repo = null,
   headRepository = null,
+  syncBaseRef = null,
   cleanPaths = DEFAULT_CLEAN_PATHS,
   installCommand = null,
   skipInstall = false,
@@ -1315,6 +1335,8 @@ function prepareSlotWorktree({
     headSha,
     resolvedFetchRemote,
     resolvedPushRemote,
+    syncPushRepo: syncBaseRef ? listGitRemotes(slotPath).find(r => r.name === resolvedPushRemote)?.pushSlug?.toLowerCase() : null,
+    baseComparison: syncBaseRef ? compareBase(repo, syncBaseRef, headSha) : null,
     previousHeldRef,
     before,
     lockfileHashAfter,
@@ -1333,6 +1355,8 @@ function buildPrepareResult(ctx, installed) {
     branch: ctx.branch,
     headSha: ctx.headSha,
     fetchRemote: ctx.resolvedFetchRemote,
+    baseComparison: ctx.baseComparison,
+    syncPushRepo: ctx.syncPushRepo,
     pushRemote: ctx.resolvedPushRemote,
     previousHeldRef: ctx.previousHeldRef,
     lockfileHashBefore: ctx.before.lockfileHash,
@@ -1655,6 +1679,7 @@ module.exports = {
   listGitRemotes,
   resolveRemoteForRepo,
   inspectSlot,
+  compareBase,
   prepareSlot,
   prepareSlotAsync,
   runInstallCommandAsync,

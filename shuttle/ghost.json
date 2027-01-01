@@ -3,7 +3,7 @@
   "minCindyVersion": "0.1.174",
   "id": "shuttle",
   "name": "织梭 Shuttle",
-  "version": "0.2.21",
+  "version": "0.2.22",
   "githubRelease": "qsoyq/cindy-shuttle-plugin",
   "author": "qsoyq",
   "description": "用固定可复用的工作树槽位串行跟进多个 GitHub PR，平时零 Token 批量扫描与防抖，仅在确有技术阻塞时派发短轮次修复。",
@@ -142,6 +142,7 @@
           "sessionMode": { "type": "string", "enum": ["unattended", "debug"], "description": "会话管理模式：unattended（无人值守：后台隐藏运行、完结自动归档、异常自动浮出）或 debug（调试/有人值守：侧边栏可见运行、正常完结自动归档）。" },
           "autoDispatch": { "type": "boolean", "description": "扫描发现待修 PR 且槽位空闲时是否自动派发。" },
           "allowPush": { "type": "boolean", "description": "是否默认授权 --force-with-lease 推送。" },
+          "baseSync": { "type": "boolean", "description": "独立评估仅基线或环境 CI 失败的 PR，落后基线满 72 小时且获授权才同步。默认关闭。" },
           "policyPrompt": { "type": "string", "description": "可选：仓库自定义跟进与门禁提示词（具体标签/评论语义、测试偏好等交给 Agent/LLM 灵活判断，保持插件本身通用无仓库特化）。" },
           "stopBatch": { "type": "boolean", "description": "为 true 时停止当前连续批处理续派（当前运行中的单条任务不受中断）。" }
         },
@@ -181,5 +182,5 @@
       }
     }
   ],
-  "releaseNotes": "0.2.21：为 reconciling 状态增加 5 分钟观察期与任务活动二次核实，减少短暂对账窗口触发的人工核实误报。首次进入 reconciling 时先观察不告警；持续检测消息、轮次进展（runProgress）、流式预览与任务活跃元数据变化，有新活动继续观察，恢复 running 自动清零异常计时，拿到有效回执仍按原有安全规则回收槽位；仅在连续 5 分钟状态不明且无新活动时标记需人工核实，同时完整保留 15 分钟运行超时告警与槽位防误释放安全边界。无需新增权限。"
+  "releaseNotes": "0.2.22：新增可选的 72 小时主干同步。仅在派发符合条件的 CI 失败任务时额外查询一次 GitHub 对比结果。需要原有推送授权和定向验证。相同基线问题连续等待三次或同步后复发时延长冷却。默认关闭，无新增权限。"
 }

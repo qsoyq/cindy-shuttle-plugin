@@ -30,6 +30,7 @@
     $('#excludedPrs').value = (cfg.excludedPrs || []).join(', ')
     $('#autoAvoidExternalPrTriggers').checked = cfg.autoAvoidExternalPrTriggers !== false
     $('#autoDispatch').checked = Boolean(cfg.autoDispatch)
+    $('#baseSync').checked = Boolean(cfg.baseSync)
     $('#allowPush').checked = Boolean(cfg.allowPush)
     $('#policyPrompt').value = cfg.policyPrompt || ''
     $('#model').textContent = state.routeLabel || t('modelNone')
@@ -92,6 +93,7 @@
       permissionMode: $('#permissionMode').value || '',
       sessionMode: $('#sessionMode').value || 'unattended',
       autoDispatch: Boolean($('#autoDispatch').checked),
+      baseSync: Boolean($('#baseSync').checked),
       allowPush: Boolean($('#allowPush').checked),
       policyPrompt: $('#policyPrompt').value,
       notifyInstruction: $('#notify').value
@@ -111,6 +113,7 @@
   $('#sessionMode').addEventListener('change', function () { save({ sessionMode: $('#sessionMode').value || 'unattended' }) })
   $('#slotCount').addEventListener('change', function () { save({ slotCount: Number($('#slotCount').value) }) })
   $('#autoDispatch').addEventListener('change', function () { save({ autoDispatch: Boolean($('#autoDispatch').checked) }) })
+  $('#baseSync').addEventListener('change', function () { save({ baseSync: Boolean($('#baseSync').checked) }) })
   $('#allowPush').addEventListener('change', function () { save({ allowPush: Boolean($('#allowPush').checked) }) })
 
   $('#detect').addEventListener('click', function () {

@@ -23,6 +23,7 @@
       excludedPlaceholder: '逗号分隔，如：123, 456',
       autoAvoidLabel: '自动避让已被本机 Cindy 活跃 prTrigger 跟进的 PR',
       autoDispatchLabel: '发现待修 PR 自动派发',
+      baseSyncLabel: '仅基线 CI 失败时，落后 72 小时后同步基线',
       allowPushLabel: '验证通过后允许推送',
       modelTitle: '模型与运行方式',
       modelNone: '未选择（派发前必填）',
@@ -50,7 +51,7 @@
       policyAlreadyHint: '已包含该条规则',
       policyPresets: [
         { label: '+ 等外部评审静默跳过', text: '- 若本 PR 无可修技术问题、仅在等待维护者评审或外部讨论排期，静默返回 waiting_external，严禁触发外部通知。' },
-        { label: '+ 忽略无关 Flake', text: '- 若失败 CI 明显属于与本 PR 改动无关的主干既有失败或环境抖动，只记录证据不顺手修复，直接返回 baseline_wait 或 no_change。' },
+        { label: '+ 忽略无关 Flake', text: '- 若全部失败均属无关基线故障或环境抖动，不修无关代码。先按织梭本轮明确授权的独立主干同步规则评估，未同步则记录原因并返回 baseline_wait。维护者要求暂停或待讨论时禁止同步。' },
         { label: '+ 仅跑最小定向测试', text: '- 验证只跑与本 PR 改动文件直接相关的最小单测和失败检查，不跑全仓 typecheck 或重复整仓门禁。' },
         { label: '+ 冲突合基线不 Rebase', text: '- 遇合并冲突直接合入最新基线分支解决并验证，不对共享 PR 分支执行 rebase。' }
       ],
@@ -84,6 +85,7 @@
       excludedPlaceholder: 'Comma-separated, e.g. 123, 456',
       autoAvoidLabel: 'Auto-avoid PRs followed by active local prTrigger schedules',
       autoDispatchLabel: 'Auto-dispatch actionable PRs',
+      baseSyncLabel: 'Sync base after 72h for baseline-only CI failures',
       allowPushLabel: 'Allow push after verification',
       modelTitle: 'Model & execution',
       modelNone: 'Not set (required)',
@@ -111,7 +113,7 @@
       policyAlreadyHint: 'Rule already included',
       policyPresets: [
         { label: '+ Silent wait on review', text: '- If no technical fixes are needed and the PR is only waiting on maintainer review or external discussion, stop silently with waiting_external and do not send external notifications.' },
-        { label: '+ Skip unrelated flakes', text: '- If failing CI checks are clearly unrelated baseline failures or environment flakes, report evidence without editing unrelated code (return baseline_wait or no_change).' },
+        { label: '+ Skip unrelated flakes', text: '- If failing CI checks are clearly unrelated baseline failures or environment flakes, assess explicitly authorized base sync first. Otherwise report baseline_wait without unrelated edits.' },
         { label: '+ Minimal targeted tests', text: '- Run only the narrowest unit tests or failing check covering changed files; avoid full-monorepo typecheck or repeated repo-wide gates.' },
         { label: '+ Merge base, no rebase', text: '- Resolve merge conflicts by merging the target base branch cleanly; never rebase a shared PR branch.' }
       ],

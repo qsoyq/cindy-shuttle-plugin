@@ -797,3 +797,110 @@ test('reconciling observation clock survives restart and escalates after 5m inac
   assert.equal(reboot.rt.publicSnapshot().health.status, 'error')
   assert.deepEqual(reboot.rt.publicSnapshot().health.uncertainSlots, ['slot-1'])
 })
+
+const hour = 3600_000
+const ciOnly = { ...item, baseRefName: 'main', headRefName: 'fix/one', mergeable: 'MERGEABLE',
+  reason: 'ci-failed', actionKinds: ['ci-failed'], failedChecks: ['verify'], labels: [] }
+const comparison = { sha: 'b'.repeat(40), behind: 5, mergeBaseAt: now - 72 * hour }
+const syncConfig = { ...config, baseSync: true, allowPush: true, debounceHours: 6 }
+const candidate = (state = {}, pr = ciOnly, cfg = syncConfig) => main.baseSyncCandidate(state, cfg, pr, cfg.repo)
+const waitReceipt = { parsed: true, pr: 1, expectedHeadSha: item.headRefOid,
+  outcome: 'baseline_wait', baselineCause: 'checkout-timeout' }
+
+test('sync requires a pure CI failure, no holds and fresh, positive comparison at 72h', () => {
+  assert.equal(main.normalizeConfig({}).baseSync, false)
+  assert.equal(candidate({}, ciOnly, config), null)
+  for (const patch of [{ isDraft: true }, { labels: ['awaiting-discussion'] }, { labels: ['WIP'] },
+    { unresolvedThreads: 1 }, { pendingChecks: ['lint'] }, { pendingCheckCount: 1 },
+    { mergeable: 'UNKNOWN' }, { mergeable: 'CONFLICTING' }, { reviewDecision: 'CHANGES_REQUESTED' },
+    { bucket: 'excluded' }, { actionKinds: ['ci-failed', 'merge-conflict'] }]) {
+    assert.equal(candidate({}, { ...ciOnly, ...patch }, { ...syncConfig, holdLabels: ['wip'] }), null)
+  }
+  assert.equal(candidate({ pausedPrs: { 1: true } }), null)
+  assert.equal(candidate({ autoExcludedPrs: [1] }), null)
+  assert.equal(candidate({}, ciOnly, { ...syncConfig, managedPrs: [2] }), null)
+  assert.equal(candidate({}, ciOnly, { ...syncConfig, excludedPrs: [1] }), null)
+  const assess = (cmp, time = now, push = true) => main.assessBaseSync(candidate(), cmp, time, push)
+  for (const cmp of [null, { ...comparison, behind: 0 }, { ...comparison, sha: 'bad' },
+    { ...comparison, mergeBaseAt: now + 1 }, { ...comparison, mergeBaseAt: 0 }]) assert.equal(assess(cmp).baseSha, '')
+  assert.equal(assess(comparison, now - 1).baseSha, '')
+  assert.equal(assess(comparison, now, false).baseSha, '')
+  assert.equal(assess(comparison).baseSha, comparison.sha)
+})
+
+test('three same-cause waits persist, cap cooldown at eligibility and reset on changed evidence', () => {
+  const state = { dispatchedPrs: {} }
+  for (let i = 1; i <= 3; i++) {
+    const at = now - (9 - i * 2) * hour
+    const plan = main.assessBaseSync(candidate(state), comparison, at, true)
+    const sync = main.finishBaseSync(plan, waitReceipt, true, 1, at)
+    assert.equal(sync.waits, i)
+    state.dispatchedPrs[1] = { ok: true, outcome: 'baseline_wait', prFingerprint: item.prFingerprint, finishedAt: at, sync }
+  }
+  const restored = main.compactStateForKv(state)
+  assert.equal(candidate(restored).waits, 3)
+  assert.equal(main.isPrDebounced(restored, syncConfig, ciOnly, now - 1), true)
+  assert.equal(main.isPrDebounced(restored, syncConfig, ciOnly, now), false)
+  assert.equal(candidate(state, { ...ciOnly, prFingerprint: 'changed' }).waits, 0)
+  assert.equal(candidate(state, ciOnly, { ...syncConfig, repo: 'owner/other' }).waits, 0)
+  assert.equal(candidate(state, { ...ciOnly, failedChecks: ['lint'] }).waits, 0)
+  const plan = main.assessBaseSync(candidate(state), comparison, now, true)
+  assert.equal(main.finishBaseSync(plan, { ...waitReceipt, baselineCause: 'different' }, true, 1, now).waits, 1)
+  assert.equal(main.finishBaseSync(plan, waitReceipt, false, 1, now), null)
+  assert.equal(main.finishBaseSync(plan, waitReceipt, true, 2, now), null)
+})
+
+test('dispatch to receipt honors expected base and source SHA and slows only same-cause recurrences', async t => {
+  const next = 'c'.repeat(40)
+  const pushed = { ...waitReceipt, outcome: 'pushed', finalHeadSha: next, syncedBaseSha: comparison.sha }
+  let sent, base
+  const { rt, saved } = runtime(t, {
+    state: { items: [ciOnly] },
+    prepare({ method, params }) {
+      if (method === 'shuttle/prepare-slot') base = params.syncBaseRef
+      return { ok: true, result: { ok: true, branch: 'test', slotPath: '/slots/1', pushRemote: 'fork',
+        headSha: item.headRefOid, baseComparison: comparison, syncPushRepo: config.repo } }
+    },
+    tasks: {
+      async send({ text }) { sent = text; return { runId: 'r' } },
+      async getRun() { return { status: 'completed', outputMessageId: 'm' } },
+      async readMessages() { return { items: [{ id: 'm', role: 'assistant',
+        text: '```shuttle-receipt\n' + JSON.stringify(pushed) + '\n```' }] } }
+    }
+  })
+  await rt.load()
+  await rt.handleTool('shuttle_configure', { baseSync: true, allowPush: true })
+  assert.equal((await rt.dispatchFixRound()).dispatched, true)
+  assert.equal(base, 'main')
+  assert.ok(sent.includes(comparison.sha))
+  assert.doesNotMatch(sent, /--force/)
+  assert.match(sent, /禁止强推/)
+  const plan = saved.state.dispatchedPrs[1].sync
+  assert.equal(main.finishBaseSync(plan, { ...pushed, syncedBaseSha: 'wrong' }, true, 1, now), null)
+  await rt.reconcileActiveSlots()
+  assert.equal(saved.state.dispatchedPrs[1].sync.head, next)
+  const updated = { ...ciOnly, headRefOid: next, prFingerprint: 'after' }
+  const again = main.assessBaseSync(candidate(saved.state, updated), comparison, now + hour, true)
+  assert.equal(again.baseSha, '')
+  assert.equal(again.synced, true)
+  const sync = main.finishBaseSync(again, { ...waitReceipt, expectedHeadSha: next }, true, 1, now + hour)
+  const state = { dispatchedPrs: { 1: { ok: true, outcome: 'baseline_wait', prFingerprint: 'after', finishedAt: now + hour, sync } } }
+  assert.equal(main.isPrDebounced(state, syncConfig, updated, now + 12 * hour), true)
+  assert.equal(main.isPrDebounced(state, syncConfig, updated, now + 13 * hour), false)
+  assert.equal(main.isPrDebounced(state, syncConfig, { ...updated, prFingerprint: 'new' }, now + 4 * hour), false)
+})
+
+test('a fork with a mismatched push URL never receives a base sync authorization', async t => {
+  let sent
+  const { rt } = runtime(t, {
+    state: { items: [{ ...ciOnly, headRepository: 'contributor/repo', isCrossRepository: true }] },
+    settings: { baseSync: true, allowPush: true },
+    prepare: () => ({ ok: true, result: { ok: true, branch: 'test', slotPath: '/slots/1', pushRemote: 'origin',
+      headSha: item.headRefOid, baseComparison: comparison, syncPushRepo: config.repo } }),
+    tasks: { async send({ text }) { sent = text; return { runId: 'r' } } }
+  })
+  await rt.load()
+  assert.equal((await rt.dispatchFixRound()).dispatched, true)
+  assert.ok(!sent.includes(comparison.sha))
+  assert.match(sent, /未满足独立同步条件/)
+})
